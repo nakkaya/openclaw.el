@@ -143,6 +143,32 @@
                                (overlays-in (point-min) (point-max)))))))
   (openclaw-test--kill-chats))
 
+(ert-deftest openclaw-test-blank-line-before-fold ()
+  "A block following reply text is one blank line below it."
+  (openclaw-test--with-gateway
+   (with-current-buffer (openclaw-test--open-chat "bl")
+     (openclaw--chat-render
+      (list (list :role "assistant"
+                  :content (list (list :type "text" :text "Let me re-run.")
+                                 (list :type "toolCall" :id "t1" :name "exec"
+                                       :arguments '(:command "ls"))
+                                 (list :type "toolCall" :id "t2" :name "exec"
+                                       :arguments '(:command "ls"))))))
+     (should (string-match-p "Let me re-run\\.\n\n⚙ Terminal\n~~~~\n[^⚙]*~~~~\n⚙ Terminal"
+                             (buffer-string)))))
+  (openclaw-test--kill-chats))
+
+(ert-deftest openclaw-test-streamed-blank-line-before-fold ()
+  "A streamed block following reply text is one blank line below it."
+  (openclaw-test--with-gateway
+   (with-current-buffer (openclaw-test--open-chat "sb" (openclaw-test--messages 2))
+     (dolist (text '("Let me re-run." "Let me re-run.\n\n"))
+       (openclaw--chat-on-event "agent" `(:sessionKey "sb" :stream "assistant" :data (:delta ,text)))
+       (openclaw--chat-on-event "agent" '(:sessionKey "sb" :stream "tool" :data (:phase "start" :name "exec" :args (:command "ls"))))
+       (should (string-match-p "Let me re-run\\.\n\n⚙ Terminal" (buffer-string)))
+       (openclaw--chat-render (openclaw-test--messages 2)))))
+  (openclaw-test--kill-chats))
+
 (ert-deftest openclaw-test-code-highlighting ()
   "Code blocks are highlighted by their language's major mode."
   (openclaw-test--with-gateway

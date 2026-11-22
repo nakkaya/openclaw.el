@@ -1911,6 +1911,9 @@ markup and URLs, so line and table widths match what the chat shows."
                    (concat (openclaw--close-fences (string-trim content)) "\n")))
         (let (prev)
           (dolist (block content)
+            (when (and (equal prev "text")
+                       (member (plist-get block :type) '("thinking" "toolCall")))
+              (insert "\n"))
             (pcase (plist-get block :type)
               ("text"
                ;; Text blocks often carry their own leading/trailing
@@ -2238,6 +2241,9 @@ FN gets non-nil when STREAM differs from the previous one (a new block)."
             (setq openclaw--live-fold nil))
           (when (and (equal stream "assistant")
                      (member openclaw--live-stream '("thinking" "tool")))
+            (insert "\n"))
+          (when (and (equal openclaw--live-stream "assistant")
+                     (not (eq (char-before (1- (point))) ?\n)))
             (insert "\n"))
           (unless openclaw--live-stream (openclaw--insert-header "assistant"))
           (setq openclaw--live-stream stream))
