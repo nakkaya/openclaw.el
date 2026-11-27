@@ -183,6 +183,26 @@
                    (ensure-list (get-text-property (1- (point)) 'face))))))
   (openclaw-test--kill-chats))
 
+(ert-deftest openclaw-test-bold-over-lines ()
+  "Bold filled over two lines is bold even when the lines are fontified
+apart, as redisplay does a chunk or a window at a time."
+  (openclaw-test--with-gateway
+   (with-current-buffer (openclaw-test--open-chat "bo")
+     (openclaw--chat-render
+      (list (list :role "assistant"
+                  :content (concat "Then:\n\n**My recommendation for the most paranoid, automatable,"
+                                   " trustworthy route, which takes a few hops:**\n"))))
+     (goto-char (point-min))
+     (search-forward "hops")
+     (let ((mid (line-beginning-position)))
+       (should-not (string-prefix-p "**My" (buffer-substring mid (point))))   ; filled over two lines
+       (font-lock-fontify-region (point-min) mid)
+       (font-lock-fontify-region mid (point-max)))
+     (goto-char (point-min))
+     (search-forward "**My")
+     (should (memq 'markdown-bold-face (ensure-list (get-text-property (point) 'face))))))
+  (openclaw-test--kill-chats))
+
 (ert-deftest openclaw-test-plain-url-trailing-markup ()
   "A plain URL ends before trailing emphasis or punctuation, as in GFM:
 clicking **https://x.y/a**. opens https://x.y/a."

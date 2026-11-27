@@ -1122,6 +1122,14 @@ That is code blocks and inline code."
             (setq found t))))
       found)))
 
+(defvar font-lock-beg)
+(defvar font-lock-end)
+
+(defun openclaw--extend-to-paragraph ()
+  "Extend the region font-lock is about to fontify to whole paragraphs."
+  (when-let* ((r (markdown-syntax-propertize-extend-region font-lock-beg font-lock-end)))
+    (setq font-lock-beg (car r) font-lock-end (cdr r))))
+
 (define-derived-mode openclaw-chat-mode gfm-mode "OpenClaw"
   "Chat with an OpenClaw session.
 Prose is filled to `fill-column'; tables and code extend sideways."
@@ -1152,6 +1160,10 @@ Prose is filled to `fill-column'; tables and code extend sideways."
               (concat "\\(" (regexp-opt markdown-uri-types)
                       ":[^]\t\n\r<>; ]*[^]\t\n\r<>; ?!.,:*_~]\\)"))
   (setq-local fill-column openclaw-fill-column)
+  ;; Filling splits bold and the like over lines, which markdown-mode
+  ;; only matches when fontified in one go; redisplay goes a chunk or a
+  ;; window at a time, so fontify whole paragraphs.
+  (add-hook 'font-lock-extend-region-functions #'openclaw--extend-to-paragraph nil t)
   ;; Highlight code blocks with their language's major mode.
   (setq-local markdown-fontify-code-blocks-natively t)
   (add-hook 'fill-nobreak-predicate #'openclaw--fill-nobreak-p nil t)
