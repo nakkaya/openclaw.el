@@ -1112,6 +1112,7 @@ stored messages when the run ends.")
   ;; and would move into the prompt; override that remap.
   "<remap> <move-beginning-of-line>" #'openclaw-chat-beginning-of-line
   "DEL" #'openclaw-chat-delete-backward
+  "TAB" #'openclaw-chat-tab
   "C-c C-g" #'openclaw-chat-reload
   "C-<up>" #'openclaw-chat-previous-message
   "C-<down>" #'openclaw-chat-next-message
@@ -1190,9 +1191,14 @@ Prose is filled to `fill-column'; tables and code extend sideways."
   (add-function :filter-return (local 'filter-buffer-substring-function)
                 #'openclaw--trim-hidden)
   (add-hook 'yank-transform-functions #'openclaw--fill-yank nil t)
-  (add-hook 'completion-at-point-functions #'openclaw--command-capf nil t)
+  ;; Complete only slash commands: word and dictionary completion
+  ;; (`text-mode' adds ispell's) would pop up all through the prose.
+  (setq-local completion-at-point-functions '(openclaw--command-capf))
+  (setq-local company-backends '(company-capf))
   (add-hook 'window-size-change-functions #'openclaw--pin-bottom nil t)
   (add-hook 'kill-buffer-hook #'openclaw--chat-unsubscribe nil t))
+
+(defvar company-backends)
 
 (defvar-local openclaw--live-model nil
   "(PROVIDER . MODEL) reported when the current/last run started.")
@@ -2844,6 +2850,24 @@ RET on a collapsed block header toggles it instead (its own keymap)."
   (if (>= (point) openclaw--input-marker)
       (openclaw-chat-send)
     (openclaw--goto-end)))
+
+(declare-function company-complete-common "company")
+
+(defun openclaw-chat-tab ()
+  "Complete a slash command, or indent the input as markdown would.
+The input is indented on its own: its first line shares the prompt's,
+which markdown would indent into.  In the transcript, cycle as
+`markdown-cycle' does."
+  (interactive nil openclaw-chat-mode)
+  (cond
+   ((< (point) openclaw--input-marker) (call-interactively #'markdown-cycle))
+   ((openclaw--command-capf)
+    (if (bound-and-true-p company-mode)
+        (company-complete-common)
+      (completion-at-point)))
+   (t (save-restriction
+        (narrow-to-region openclaw--input-marker (point-max))
+        (indent-for-tab-command)))))
 
 (defun openclaw-chat-abort ()
   "Abort the running turn in this session."

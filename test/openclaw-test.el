@@ -270,6 +270,33 @@ but not while a window shows them."
        (should (get-text-property (point-min) 'read-only)))))
   (openclaw-test--kill-chats))
 
+(ert-deftest openclaw-test-completion-only-commands ()
+  "A chat completes only slash commands: no word or dictionary completion,
+with `completion-at-point' or company alike."
+  (openclaw-test--with-gateway
+   (with-current-buffer (openclaw-test--open-chat "cc" (openclaw-test--messages 2))
+     (should (equal completion-at-point-functions '(openclaw--command-capf)))
+     (should (local-variable-p 'company-backends))
+     (should (equal company-backends '(company-capf)))))
+  (openclaw-test--kill-chats))
+
+(ert-deftest openclaw-test-tab-completes-command ()
+  "TAB completes a slash command, and never moves into the prompt."
+  (openclaw-test--with-gateway
+   (with-current-buffer (openclaw-test--open-chat "tb" (openclaw-test--messages 2))
+     (setq openclaw--commands
+           (list (list :name "compact" :textAliases '("/compact") :description "Compact.")))
+     (goto-char (point-max))
+     (insert "/compa")
+     (openclaw-chat-tab)
+     (should (string-suffix-p "> /compact" (buffer-string)))
+     (delete-region openclaw--input-marker (point-max))
+     (insert "hello")
+     (openclaw-chat-tab)
+     (should (>= (point) openclaw--input-marker))
+     (should (string-suffix-p "> hello" (buffer-string)))))
+  (openclaw-test--kill-chats))
+
 (ert-deftest openclaw-test-code-highlighting ()
   "Code blocks are highlighted by their language's major mode."
   (openclaw-test--with-gateway
