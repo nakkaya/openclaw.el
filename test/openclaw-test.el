@@ -169,6 +169,107 @@
        (openclaw--chat-render (openclaw-test--messages 2)))))
   (openclaw-test--kill-chats))
 
+(ert-deftest openclaw-test-transcript-edits-not-undoable ()
+  "Streaming and reloading the transcript record nothing for undo."
+  (openclaw-test--with-gateway
+   (with-current-buffer (openclaw-test--open-chat "un" (openclaw-test--messages 2))
+     (should (listp buffer-undo-list))
+     (dotimes (i 50)
+       (openclaw--chat-on-event
+        "agent" `(:sessionKey "un" :stream "assistant" :data (:delta ,(format "chunk %d " i)))))
+     (openclaw--chat-render (openclaw-test--messages 2))
+     (should-not (delq nil (copy-sequence buffer-undo-list)))))
+  (openclaw-test--kill-chats))
+
+(ert-deftest openclaw-test-undo-input-across-transcript-edit ()
+  "Undo in the input works and never touches the transcript."
+  (openclaw-test--with-gateway
+   (with-current-buffer (openclaw-test--open-chat "ui" (openclaw-test--messages 2))
+     (goto-char (point-max))
+     (insert "hello")
+     (undo-boundary)
+     (openclaw--chat-on-event
+      "agent" '(:sessionKey "ui" :stream "assistant" :data (:delta "streamed reply")))
+     (goto-char (point-max))
+     (insert " world")
+     (undo-boundary)
+     (let ((last-command nil)) (undo))
+     (should (string-suffix-p "> hello" (buffer-string)))
+     (should (string-match-p "streamed reply" (buffer-string)))))
+  (openclaw-test--kill-chats))
+
+(defun openclaw-test--numbered (from to)
+  "Messages number FROM to TO - 1, as `openclaw-test--messages' makes them."
+  (seq-subseq (openclaw-test--messages to) from))
+
+(ert-deftest openclaw-test-reload-limit ()
+  "A chat loads only the last `openclaw-chat-max-messages' messages."
+  (openclaw-test--with-gateway
+   (let ((openclaw-chat-max-messages 7))
+     (with-current-buffer (openclaw-test--open-chat "rl" (openclaw-test--messages 4))
+       (openclaw-chat-reload)
+       (should (= 7 (plist-get (openclaw-test--params "chat.history") :limit))))))
+  (openclaw-test--kill-chats))
+
+(ert-deftest openclaw-test-load-older ()
+  "The top line loads the page before the messages shown, above them."
+  (openclaw-test--with-gateway
+   (let ((openclaw-chat-max-messages 4))
+     (setq openclaw--sessions (list (list :key "lo" :displayName "lo")))
+     (openclaw-chat "lo")
+     (openclaw-test--reply "chat.history"
+                           (list :messages (openclaw-test--numbered 4 8) :hasMore t))
+     (with-current-buffer (openclaw--chat-buffer "lo")
+       ;; The "+" is drawn, not in the text: markdown would make it a bullet.
+       (should (string-prefix-p "Load older messages" (buffer-substring-no-properties (point-min) (point-max))))
+       ;; Centered on the window, whatever its width.
+       (should (seq-some (lambda (o)
+                           (let ((s (or (overlay-get o 'before-string) " ")))
+                             (and (equal (get-text-property 0 'display s)
+                                         '(space :align-to (- center 10.5)))
+                                  (string-suffix-p "+ " s))))
+                         (overlays-at (point-min))))
+       (goto-char (point-min))
+       (openclaw-chat-load-older)
+       (let ((params (openclaw-test--params "chat.history")))
+         (should (= 4 (plist-get params :offset)))
+         (should (= 4 (plist-get params :limit))))
+       (openclaw-test--reply "chat.history"
+                             (list :messages (openclaw-test--numbered 0 4) :hasMore :false))
+       (let ((text (buffer-string)))
+         (should-not (string-match-p "Load older" text))
+         (should (< (string-search "message number 0" text)
+                    (string-search "message number 3" text)
+                    (string-search "message number 4" text))))
+       (should (= 8 (length openclaw--message-starts)))
+       ;; You stay where you were: at the first message shown before.
+       (should (>= (point) (save-excursion (goto-char (point-min))
+                                           (search-forward "message number 3")
+                                           (point))))
+       (should (get-text-property (point-min) 'read-only)))))
+  (openclaw-test--kill-chats))
+
+(ert-deftest openclaw-test-trim-messages ()
+  "After a turn, messages beyond `openclaw-chat-max-messages' are dropped,
+but not while a window shows them."
+  (openclaw-test--with-gateway
+   (let ((openclaw-chat-max-messages 4))
+     (with-current-buffer (openclaw-test--open-chat "tm" (openclaw-test--numbered 0 4))
+       (set-window-buffer (selected-window) (current-buffer))
+       (set-window-start (selected-window) (point-min))
+       (openclaw--chat-replace-turn (openclaw-test--numbered 4 6))
+       (should (string-match-p "message number 0" (buffer-string)))
+       (set-window-buffer (selected-window) (get-buffer-create "*scratch*"))
+       (openclaw--chat-replace-turn (openclaw-test--numbered 6 7))
+       (let ((text (buffer-substring-no-properties (point-min) (point-max))))
+         (should (string-prefix-p "Load older messages" text))
+         (should-not (string-match-p "message number [012]\\b" text))
+         (should (string-match-p "message number 3" text))
+         (should (string-match-p "message number 6" text)))
+       (should (= 4 (length openclaw--message-starts)))
+       (should (get-text-property (point-min) 'read-only)))))
+  (openclaw-test--kill-chats))
+
 (ert-deftest openclaw-test-code-highlighting ()
   "Code blocks are highlighted by their language's major mode."
   (openclaw-test--with-gateway

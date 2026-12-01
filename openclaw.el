@@ -135,6 +135,13 @@ own width, or stay flush left when wider than the window.  Takes
 effect for newly opened chat buffers."
   :type 'boolean)
 
+(defcustom openclaw-chat-max-messages 50
+  "Number of recent messages a chat shows.
+Older ones load on demand from the line at the top.  After each turn,
+the oldest beyond this number are dropped again, unless a window shows
+them."
+  :type 'natnum)
+
 (defvar openclaw-event-functions nil
   "Abnormal hook run with (EVENT PAYLOAD) for every gateway event.")
 
@@ -1088,6 +1095,12 @@ stored messages when the run ends.")
 (defvar-local openclaw--gap-overlay nil
   "Overlay padding a streamed draft with a blank line before the prompt.")
 
+(defvar-local openclaw--message-starts nil
+  "Markers at the start of each stored message shown, oldest first.")
+
+(defvar-local openclaw--older-messages nil
+  "Non-nil when the gateway has messages older than those shown.")
+
 (defvar-keymap openclaw-chat-mode-map
   ;; Same keys as agent-shell / comint.
   "RET" #'openclaw-chat-return
@@ -1477,6 +1490,10 @@ Their arguments (whole scripts, long queries) make poor one-liners.")
   "RET" #'openclaw-chat-toggle-fold
   "TAB" #'openclaw-chat-toggle-fold
   "<mouse-1>" #'openclaw-chat-toggle-fold)
+
+(defvar-keymap openclaw-load-older-map
+  "RET" #'openclaw-chat-load-older
+  "<mouse-1>" #'openclaw-chat-load-older)
 
 (defun openclaw--fold-start (label face)
   "Insert a collapsed header LABEL in FACE; return the (empty) body overlay."
@@ -2106,10 +2123,119 @@ Those in the input follow the end, with the prompt on their last line."
           (goto-char (point-max))
           (recenter -1))))))
 
+(defun openclaw--clear-undo ()
+  "Forget the undo history, before an edit of the transcript.
+Transcript edits aren't recorded for undo: they come from the network,
+so Emacs never trims them and garbage collection slows to a crawl.
+Older entries would undo the wrong text once the edit moves positions."
+  (when (listp buffer-undo-list)
+    (setq buffer-undo-list nil)))
+
+(defun openclaw--insert-messages (messages)
+  "Insert MESSAGES at point, returning a marker at the start of each."
+  (let ((results (openclaw--tool-results messages)))
+    (mapcar (lambda (m)
+              (prog1 (point-marker)
+                (openclaw--insert-message m results)))
+            messages)))
+
+(defun openclaw--insert-load-older ()
+  "Insert the line for loading older messages at point."
+  (let ((label "Load older messages")
+        (start (point)))
+    (insert (propertize label 'font-lock-face 'openclaw-tool) "\n\n")
+    (let ((ov (make-overlay start (+ start (length label)))))
+      (overlay-put ov 'openclaw t)
+      ;; Centered on the window, not the message column.  The "+" is
+      ;; drawn here: in the text, markdown would make it a list bullet.
+      (overlay-put ov 'before-string
+                   (concat (propertize " " 'display
+                                       `(space :align-to
+                                                (- center ,(/ (+ 2 (string-width label)) 2.0))))
+                           (propertize "+ " 'face 'openclaw-tool)))
+      (overlay-put ov 'keymap openclaw-load-older-map)
+      (overlay-put ov 'mouse-face 'highlight)
+      (overlay-put ov 'help-echo "RET or click: load older messages"))))
+
+(defun openclaw-chat-load-older ()
+  "Load the messages before those shown, above them."
+  (interactive nil openclaw-chat-mode)
+  (let ((buf (current-buffer))
+        (shown (length openclaw--message-starts)))
+    (openclaw-request
+     "chat.history" `(:sessionKey ,openclaw--session-key
+                     :limit ,openclaw-chat-max-messages :offset ,shown)
+     (lambda (ok res)
+       (when (buffer-live-p buf)
+         (with-current-buffer buf
+           (cond
+            ((not ok) (message "OpenClaw: %s" (plist-get res :message)))
+            ;; Messages arrived or were dropped meanwhile: the offset is stale.
+            ((/= shown (length openclaw--message-starts)) (openclaw-chat-load-older))
+            (t (openclaw--insert-older (plist-get res :messages)
+                                       (eq (plist-get res :hasMore) t))))))))))
+
+(defun openclaw--insert-older (messages more)
+  "Insert MESSAGES, the page before those shown, above them.
+MORE non-nil means there are older ones still.  Whoever was on the
+top line is moved to the first message shown before."
+  (openclaw--clear-undo)
+  (let* ((inhibit-read-only t)
+         (buffer-undo-list t)
+         (old (copy-marker (or (car openclaw--message-starts) openclaw--live-marker) t)))
+    (save-excursion
+      (remove-overlays (point-min) old 'openclaw t)
+      (delete-region (point-min) old)
+      (goto-char (point-min))
+      (when more (openclaw--insert-load-older))
+      (let ((new (openclaw--insert-messages messages)))
+        ;; The old first message's marker stayed at the top.
+        (dolist (m openclaw--message-starts)
+          (when (< m old) (set-marker m old)))
+        (setq openclaw--message-starts (nconc new openclaw--message-starts)))
+      (add-text-properties (point-min) old '(read-only t front-sticky t rear-nonsticky t))
+      (openclaw--center (point-min) old))
+    (setq openclaw--older-messages more)
+    (dolist (w (get-buffer-window-list nil nil t))
+      (when (< (window-point w) old)
+        (set-window-point w old)))
+    (when (< (point) old)
+      (goto-char old))
+    (set-marker old nil)))
+
+(defun openclaw--trim-messages ()
+  "Drop the oldest messages beyond `openclaw-chat-max-messages'.
+Not while a window shows any of them: you may be reading there."
+  (let ((extra (- (length openclaw--message-starts) openclaw-chat-max-messages)))
+    (when (> extra 0)
+      (let ((cut (nth extra openclaw--message-starts)))
+        (unless (seq-some (lambda (w) (< (window-start w) cut))
+                          (get-buffer-window-list nil nil t))
+          (openclaw--clear-undo)
+          (let ((inhibit-read-only t)
+                (buffer-undo-list t))
+            (dotimes (_ extra)
+              (set-marker (pop openclaw--message-starts) nil))
+            (remove-overlays (point-min) cut 'openclaw t)
+            (delete-region (point-min) cut)
+            (save-excursion
+              (goto-char (point-min))
+              (openclaw--insert-load-older)
+              (let ((end (point)))
+                ;; The new first message's marker stayed at the top.
+                (dolist (m openclaw--message-starts)
+                  (when (< m end) (set-marker m end)))
+                (add-text-properties (point-min) end
+                                     '(read-only t front-sticky t rear-nonsticky t))
+                (openclaw--center (point-min) end))))
+          (setq openclaw--older-messages t))))))
+
 (defun openclaw--chat-render (messages)
   "Replace the transcript with MESSAGES, keeping pending input.
 Windows scrolled back into the transcript keep their place."
+  (openclaw--clear-undo)
   (let* ((inhibit-read-only t)
+         (buffer-undo-list t)
          (input (buffer-substring-no-properties openclaw--input-marker (point-max)))
          (in-input (>= (point) openclaw--input-marker))
          (here (if in-input
@@ -2126,9 +2252,10 @@ Windows scrolled back into the transcript keep their place."
     (remove-overlays (point-min) (point-max) 'openclaw t)
     (erase-buffer)
     (setq openclaw--turn-start nil)
-    (let ((results (openclaw--tool-results messages)))
-      (dolist (m messages)
-        (openclaw--insert-message m results)))
+    (mapc (lambda (m) (set-marker m nil)) openclaw--message-starts)
+    (when openclaw--older-messages
+      (openclaw--insert-load-older))
+    (setq openclaw--message-starts (openclaw--insert-messages messages))
     (let ((end (point)))
       ;; `field' makes C-a stop after the prompt, like eshell/comint.
       (insert "\n" (propertize (concat (openclaw--agent-name) "> ")
@@ -2160,7 +2287,11 @@ rewind), try again every second, TRIES times (default 10)."
   (interactive nil openclaw-chat-mode)
   (let ((buf (current-buffer))
         (tries (or tries 10)))
-    (openclaw-request "chat.history" `(:sessionKey ,openclaw--session-key :limit 200)
+    (openclaw-request "chat.history"
+                      ;; Keep the older messages you loaded.
+                      `(:sessionKey ,openclaw--session-key
+                        :limit ,(max openclaw-chat-max-messages
+                                     (length openclaw--message-starts)))
                       (lambda (ok res)
                         (when (buffer-live-p buf)
                           (with-current-buffer buf
@@ -2174,7 +2305,8 @@ rewind), try again every second, TRIES times (default 10)."
                                                     (openclaw-chat-reload (1- tries)))))))
                              ((not ok) (message "OpenClaw: %s" (plist-get res :message)))
                              (t
-                              (setq openclaw--history-cursor (plist-get res :deltaCursor))
+                              (setq openclaw--history-cursor (plist-get res :deltaCursor)
+                                    openclaw--older-messages (eq (plist-get res :hasMore) t))
                               (openclaw--chat-render (plist-get res :messages))))))))))
 
 (defvar-local openclaw--live-text-start nil
@@ -2209,16 +2341,17 @@ formatted; without a usable cursor, reload the whole transcript."
 
 (defun openclaw--chat-replace-turn (messages)
   "Replace the current turn's draft with MESSAGES, the stored version."
+  (openclaw--clear-undo)
   (let ((inhibit-read-only t)
+        (buffer-undo-list t)
         (beg (or openclaw--turn-start openclaw--live-marker))
         (views (openclaw--views)))
     (save-excursion
       (remove-overlays beg openclaw--live-marker 'openclaw t)
       (delete-region beg openclaw--live-marker)
       (goto-char beg)
-      (let ((results (openclaw--tool-results messages)))
-        (dolist (m messages)
-          (openclaw--insert-message m results)))
+      (setq openclaw--message-starts
+            (nconc openclaw--message-starts (openclaw--insert-messages messages)))
       (add-text-properties beg (point) '(read-only t front-sticky t rear-nonsticky t))
       (openclaw--center beg (point)))
     (when openclaw--turn-start
@@ -2227,12 +2360,16 @@ formatted; without a usable cursor, reload the whole transcript."
           openclaw--live-stream nil
           openclaw--live-fold nil)
     (openclaw--update-gap)
-    (openclaw--restore-views views)))
+    (openclaw--restore-views views)
+    ;; After restoring: views are kept by line, which a trim would shift.
+    (openclaw--trim-messages)))
 
 (defun openclaw--chat-live (stream fn)
   "Call FN at the end of the transcript to insert streamed output.
 FN gets non-nil when STREAM differs from the previous one (a new block)."
+  (openclaw--clear-undo)
   (let ((inhibit-read-only t)
+        (buffer-undo-list t)
         (views (openclaw--views)))
     (save-excursion
       (goto-char openclaw--live-marker)
@@ -2645,7 +2782,9 @@ dedupes it by its idempotency key."
     (openclaw--set-busy t)
     (setq openclaw--attachments nil)
     (openclaw--show-attachments)
-    (let ((inhibit-read-only t))
+    (openclaw--clear-undo)
+    (let ((inhibit-read-only t)
+          (buffer-undo-list t))
       (delete-region openclaw--input-marker (point-max))
       (setq openclaw--live-stream nil)
       (save-excursion
