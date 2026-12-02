@@ -297,6 +297,22 @@ with `completion-at-point' or company alike."
      (should (string-suffix-p "> hello" (buffer-string)))))
   (openclaw-test--kill-chats))
 
+(ert-deftest openclaw-test-chat-final-ends-turn ()
+  "A reply's final \"chat\" event ends the turn, even with no agent run
+(a command such as /compact), and fetches the stored messages."
+  (openclaw-test--with-gateway
+   (with-current-buffer (openclaw-test--open-chat "cf" (openclaw-test--messages 2))
+     (setq openclaw--history-cursor "c1")
+     (dolist (state '("final" "aborted" "error"))
+       (openclaw--set-busy t)
+       (setq openclaw-test--requests nil)
+       (openclaw--chat-on-done "chat" '(:sessionKey "cf" :state "delta"))
+       (should openclaw--busy)
+       (openclaw--chat-on-done "chat" `(:sessionKey "cf" :state ,state))
+       (should-not openclaw--busy)
+       (should (openclaw-test--request "chat.history")))))
+  (openclaw-test--kill-chats))
+
 (ert-deftest openclaw-test-code-highlighting ()
   "Code blocks are highlighted by their language's major mode."
   (openclaw-test--with-gateway

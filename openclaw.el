@@ -2484,6 +2484,22 @@ Clients other than the run's get its tool calls as \"session.tool\"."
 
 (add-hook 'openclaw-event-functions #'openclaw--chat-on-event)
 
+(defun openclaw--chat-on-done (event payload)
+  "End the turn when EVENT \"chat\" PAYLOAD reports the reply done.
+The gateway sends it at the end of every reply, also for commands such
+as /compact that it runs itself: those start no agent run, so no
+lifecycle end comes."
+  (when (and (equal event "chat")
+             (member (plist-get payload :state) '("final" "aborted" "error")))
+    (when-let* ((buf (openclaw--chat-buffer (plist-get payload :sessionKey))))
+      (with-current-buffer buf
+        (when openclaw--busy
+          (openclaw--set-busy nil)
+          (openclaw--chat-update)
+          (openclaw-sessions-refresh))))))
+
+(add-hook 'openclaw-event-functions #'openclaw--chat-on-done)
+
 (defun openclaw--chat-on-message (event payload)
   "Show a message added to an open chat outside a run, e.g. a reminder.
 EVENT is \"session.message\" with PAYLOAD naming the session.  During a
