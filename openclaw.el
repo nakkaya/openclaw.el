@@ -588,7 +588,7 @@ Each level of DEPTH indents by two columns."
   (let ((depth (or depth 0)))
     (dolist (s sessions)
       (let ((kids (gethash (plist-get s :key) children)))
-        (magit-insert-section (openclaw-session (plist-get s :key) t)
+        (magit-insert-section (openclaw-session (plist-get s :key))
           (magit-insert-heading (make-string (* 2 depth) ?\s) (openclaw--session-line s))
           (when kids
             (openclaw--insert-sessions kids children (1+ depth))))))))
@@ -613,7 +613,12 @@ Each level of DEPTH indents by two columns."
     (maphash (lambda (k v) (puthash k (nreverse v) children)) children)
     (with-current-buffer (get-buffer-create openclaw--sidebar-buffer)
       (let ((inhibit-read-only t)
-            (line (line-number-at-pos)))
+            (line (line-number-at-pos))
+            ;; Each window's scroll and point, as lines: erasing the
+            ;; buffer would put them back at the top.
+            (windows (mapcar (lambda (w) (list w (line-number-at-pos (window-start w))
+                                               (line-number-at-pos (window-point w))))
+                             (get-buffer-window-list nil nil t))))
         (erase-buffer)
         (unless (derived-mode-p 'openclaw-sessions-mode) (openclaw-sessions-mode))
         (magit-insert-section (root)
@@ -636,8 +641,13 @@ Each level of DEPTH indents by two columns."
                                                                          (plist-get s :category)))
                                                       openclaw--groups))))
                                  roots))))
-        (goto-char (point-min))
-        (forward-line (1- line))))))
+        ;; Fold what was folded before; inserting only records it.
+        (magit-section-show magit-root-section)
+        (cl-flet ((pos (n) (save-excursion (goto-char (point-min)) (forward-line (1- n)) (point))))
+          (goto-char (pos line))
+          (pcase-dolist (`(,w ,start ,pt) windows)
+            (set-window-start w (pos start) t)
+            (set-window-point w (pos pt))))))))
 
 (defun openclaw-sessions-refresh (&optional fit callback)
   "Reload sessions and groups from the gateway.

@@ -1917,6 +1917,56 @@ then lands in the chat, and must not select text there as a drag."
          (should (<= (string-width line) (window-total-width)))))))
   (openclaw-test--kill-chats))
 
+(ert-deftest openclaw-test-sidebar-refresh-keeps-folds ()
+  "A refresh keeps folded groups and sessions folded, and forks start shown."
+  (let ((openclaw--groups (list (list :name "Work")))
+        (openclaw--sessions (list (list :key "a" :displayName "Alpha" :category "Work")
+                                  (list :key "b" :displayName "Beta" :parentSessionKey "a"
+                                        :forkedFromParent t)
+                                  (list :key "c" :displayName "Gamma"))))
+    (get-buffer-create "*openclaw-sessions*")
+    (openclaw--render-sidebar)
+    (with-current-buffer "*openclaw-sessions*"
+      (cl-flet ((shown (name) (save-excursion
+                                (goto-char (point-min))
+                                (search-forward name)
+                                (not (invisible-p (1- (point))))))
+                (section (name) (save-excursion
+                                  (goto-char (point-min))
+                                  (search-forward name)
+                                  (magit-current-section))))
+        (should (shown "Beta"))
+        (magit-section-hide (section "Alpha"))
+        (magit-section-hide (section "Sessions"))
+        (should-not (shown "Beta"))
+        (should-not (shown "Gamma"))
+        (openclaw--render-sidebar)
+        (should-not (shown "Beta"))
+        (should-not (shown "Gamma"))
+        (should (shown "Alpha")))))
+  (openclaw-test--kill-sidebar))
+
+(ert-deftest openclaw-test-sidebar-refresh-keeps-scroll ()
+  "A refresh keeps the sidebar window's scroll and point, also when another window is selected."
+  (let ((openclaw--groups nil)
+        (openclaw--sessions (cl-loop for i below 60
+                                     collect (list :key (format "s%d" i)
+                                                   :displayName (format "S%d" i)
+                                                   :updatedAt (- 100 i)))))
+    (save-window-excursion
+      (delete-other-windows)
+      (let ((w (split-window)))
+        (set-window-buffer w (get-buffer-create "*openclaw-sessions*"))
+        (openclaw--render-sidebar)
+        (with-current-buffer "*openclaw-sessions*"
+          (set-window-start w (save-excursion (goto-char (point-min)) (forward-line 20) (point)))
+          (set-window-point w (save-excursion (goto-char (point-min)) (forward-line 25) (point))))
+        (openclaw--render-sidebar)
+        (with-current-buffer "*openclaw-sessions*"
+          (should (= (line-number-at-pos (window-start w)) 21))
+          (should (= (line-number-at-pos (window-point w)) 26)))))
+  (openclaw-test--kill-sidebar)))
+
 (ert-deftest openclaw-test-open-from-sidebar-in-last-window ()
   "From the sidebar, a session opens in the split used last, not always the same one."
   (openclaw-test--with-gateway
