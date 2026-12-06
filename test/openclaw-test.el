@@ -297,6 +297,67 @@ with `completion-at-point' or company alike."
      (should (string-suffix-p "> hello" (buffer-string)))))
   (openclaw-test--kill-chats))
 
+(ert-deftest openclaw-test-system-message-header ()
+  "A user-role message the gateway marks as internal_system (e.g. a remote
+job's report) is headed System, not with your name, and isn't one of your
+messages for forks or navigation."
+  (openclaw-test--with-gateway
+   (let ((openclaw-user-name "Me"))
+     (with-current-buffer
+         (openclaw-test--open-chat
+          "sys" (list (list :role "user" :content "hello"
+                            :__openclaw '(:id "u1"))
+                      (list :role "user"
+                            :content [(:type "text" :text "[remote job] done\n\nLast lines:\nok")]
+                            :provenance '(:kind "internal_system" :sourceTool "hook")
+                            :__openclaw '(:id "s1"))
+                      (list :role "user" :content "[cron] ping"
+                            :provenance '(:kind "internal_system"))))
+       (goto-char (point-min))
+       (should (search-forward "Me\n\nhello" nil t))
+       (should (search-forward "System\n\n[remote job] done" nil t))
+       (goto-char (match-beginning 0))
+       (should-not (eq (get-text-property (point) 'font-lock-face) 'openclaw-user))
+       (should-not (get-text-property (point) 'openclaw-entry))
+       ;; Collapsed: the first line shows, the rest is hidden until toggled.
+       (search-forward "[remote job] done")
+       (should-not (invisible-p (1- (point))))
+       (search-forward "Last lines:")
+       (should (invisible-p (1- (point))))
+       (search-backward "[remote job] done")
+       (openclaw-chat-toggle-fold)
+       (search-forward "Last lines:")
+       (should-not (invisible-p (1- (point))))
+       ;; A one-line message has nothing to fold.
+       (should (search-forward "System\n\n[cron] ping\n" nil t))
+       (should-not (invisible-p (- (point) 2)))
+       (goto-char (point-min))
+       (should-not (search-forward "Me\n\n[remote job]" nil t)))))
+  (openclaw-test--kill-chats))
+
+(ert-deftest openclaw-test-system-message-markdown ()
+  "An expanded system message is markdown: bold is bold, only code is code,
+and an unclosed fence doesn't turn later messages into code."
+  (openclaw-test--with-gateway
+   (with-current-buffer
+       (openclaw-test--open-chat
+        "sysmd" (list (list :role "user"
+                            :content "[remote job] done\n\n**Status** fine\n\n```\nlog line\n"
+                            :provenance '(:kind "internal_system"))
+                      (list :role "assistant" :content "after **it**")))
+     (goto-char (point-min))
+     (search-forward "[remote job] done")
+     (openclaw-chat-toggle-fold)
+     (font-lock-ensure)
+     (cl-flet ((faces (s) (goto-char (point-min))
+                      (search-forward s)
+                      (ensure-list (get-text-property (1- (point)) 'face))))
+       (should (memq 'markdown-bold-face (faces "Status")))
+       (should (memq 'markdown-pre-face (faces "log line")))
+       (should (memq 'markdown-bold-face (faces "after **it")))
+       (should-not (memq 'markdown-pre-face (faces "after "))))))
+  (openclaw-test--kill-chats))
+
 (ert-deftest openclaw-test-chat-final-ends-turn ()
   "A reply's final \"chat\" event ends the turn, even with no agent run
 (a command such as /compact), and fetches the stored messages."

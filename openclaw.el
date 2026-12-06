@@ -1080,6 +1080,8 @@ Requires the operator.admin scope."
   "Face for user message headers.")
 (defface openclaw-assistant '((t :inherit font-lock-function-name-face :weight bold))
   "Face for assistant message headers.")
+(defface openclaw-system '((t :inherit shadow :weight bold))
+  "Face for headers of system messages, e.g. a remote job's report.")
 (defface openclaw-thinking '((t :inherit shadow :slant italic))
   "Face for thinking text.")
 (defface openclaw-tool '((t :inherit font-lock-comment-face))
@@ -1471,10 +1473,18 @@ pointer, and the release would select up to it as a drag."
 
 (defun openclaw--insert-header (role)
   "Insert the message header for ROLE, with a blank line after it.
-Message text is trimmed, so it never brings a blank line of its own."
-  (insert (propertize (if (equal role "user") (openclaw--user-name) (openclaw--agent-name))
-                      'font-lock-face (if (equal role "user") 'openclaw-user 'openclaw-assistant))
+ROLE is \"user\", \"assistant\" or \"system\".  Message text is trimmed,
+so it never brings a blank line of its own."
+  (insert (pcase role
+            ("user" (propertize (openclaw--user-name) 'font-lock-face 'openclaw-user))
+            ("system" (propertize "System" 'font-lock-face 'openclaw-system))
+            (_ (propertize (openclaw--agent-name) 'font-lock-face 'openclaw-assistant)))
           "\n\n"))
+
+(defun openclaw--system-message-p (msg)
+  "Non-nil if MSG is a user-role message the gateway added, not one you typed.
+E.g. a remote job's report: its provenance is \"internal_system\"."
+  (equal (plist-get (plist-get msg :provenance) :kind) "internal_system"))
 
 (defun openclaw--tool-args-text (args)
   "ARGS as text: a lone string field (e.g. a command) is shown as is."
@@ -1950,10 +1960,32 @@ markup and URLs, so line and table widths match what the chat shows."
         (content (plist-get msg :content))
         (start (point)))
     (when (member role '("user" "assistant"))
+      (when (openclaw--system-message-p msg) (setq role "system"))
       (openclaw--insert-header role)
-      (if (stringp content)
-          (insert (openclaw--format
-                   (concat (openclaw--close-fences (string-trim content)) "\n")))
+      (cond
+       ;; A system message is collapsed to its first line.
+       ((equal role "system")
+        (let* ((text (string-trim
+                      (if (stringp content) content
+                        (mapconcat (lambda (b) (or (plist-get b :text) ""))
+                                   (seq-filter (lambda (b) (equal (plist-get b :type) "text"))
+                                               content)
+                                   "\n\n"))))
+               (first (car (split-string text "\n")))
+               (rest (string-trim (substring text (length first)))))
+          (if (string-empty-p rest)
+              (insert (openclaw--format (concat first "\n")))
+            ;; Unlike tool output, the hidden part is markdown, its
+            ;; fences closed so they can't run on into later messages.
+            (let ((body (openclaw--fold-start first 'default))
+                  (start (point)))
+              (insert (openclaw--format
+                       (concat (openclaw--close-fences rest) "\n")))
+              (move-overlay body start (point))))))
+       ((stringp content)
+        (insert (openclaw--format
+                 (concat (openclaw--close-fences (string-trim content)) "\n"))))
+       (t
         (let (prev)
           (dolist (block content)
             (when (and (equal prev "text")
@@ -1978,7 +2010,7 @@ markup and URLs, so line and table widths match what the chat shows."
                   (concat (openclaw--tool-args-text args)
                           (and result (concat "\n\n" result))))))
               ("image" (insert "[image]\n")))
-            (setq prev (plist-get block :type)))))
+            (setq prev (plist-get block :type))))))
       (openclaw--insert-attachment-lines
        (mapcar (lambda (m) (cons (plist-get m :fileName) (or (plist-get m :sizeBytes) 0)))
                (plist-get (plist-get msg :__openclaw) :media)))
