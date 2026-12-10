@@ -92,6 +92,8 @@
 (require 'markdown-mode)
 (require 'mailcap)
 (require 'text-property-search)
+(require 'url)
+(defvar url-http-end-of-headers)
 
 (defgroup openclaw nil
   "Control an OpenClaw gateway."
@@ -1954,6 +1956,77 @@ markup and URLs, so line and table widths match what the chat shows."
           (put-text-property (1- beg) (1- end) 'openclaw-width width s))
         s))))
 
+;;;;; Images: shown inline where Emacs can display them, else [image].
+
+(defvar openclaw--image-cache (make-hash-table :test #'equal)
+  "Image data of artifact ids already fetched, so a reload doesn't refetch.")
+
+(defun openclaw--insert-image (block)
+  "Insert the image BLOCK as an [image] line, shown as the image if possible.
+The gateway serves it over HTTP with a short-lived ticket from
+`artifacts.download'; it is fetched once and kept in
+`openclaw--image-cache'."
+  (let ((id (plist-get block :artifactId))
+        (start (point)))
+    (insert "[image]")
+    (put-text-property start (point) 'openclaw-image id)
+    (insert "\n")
+    (when (and id (openclaw--image-frame))
+      (if-let* ((data (gethash id openclaw--image-cache)))
+          (openclaw--show-image start data)
+        (openclaw--fetch-image id)))))
+
+(defun openclaw--image-frame ()
+  "A frame that can show this chat's images, or nil.
+One showing the chat if possible.  A text frame of the same Emacs shows
+the [image] line under the image instead."
+  (seq-find #'display-images-p
+            (append (mapcar #'window-frame (get-buffer-window-list nil nil t))
+                    (frame-list))))
+
+(defun openclaw--show-image (pos data)
+  "Display the [image] line at POS as the image DATA, at most `fill-column' wide."
+  (when-let* ((frame (openclaw--image-frame))
+              (image (create-image data nil t
+                                   :max-width (* fill-column (frame-char-width frame)))))
+    ;; An overlay: markdown-mode's font-lock clears `display' text
+    ;; properties.  Tagged `openclaw', so re-renders remove it.
+    (let ((ov (make-overlay pos (+ pos (length "[image]")))))
+      (overlay-put ov 'openclaw t)
+      (overlay-put ov 'display image))))
+
+(defun openclaw--http-url (path)
+  "URL of PATH on the gateway over HTTP(S), from `openclaw-url'."
+  (let ((u (url-generic-parse-url openclaw-url)))
+    (format "%s://%s:%d%s" (if (equal (url-type u) "wss") "https" "http")
+            (url-host u) (url-port u) path)))
+
+(defun openclaw--fetch-image (id)
+  "Fetch the image artifact ID and show it in this chat."
+  (let ((buf (current-buffer)))
+    (openclaw-request
+     "artifacts.download" `(:artifactId ,id :sessionKey ,openclaw--session-key)
+     (lambda (ok res)
+       (when-let* ((ok)
+                   (path (plist-get res :url)))
+         (url-retrieve
+          (openclaw--http-url path)
+          (lambda (status)
+            (unless (plist-get status :error)
+              (let ((data (buffer-substring-no-properties
+                           (1+ url-http-end-of-headers) (point-max))))
+                (puthash id data openclaw--image-cache)
+                (when (buffer-live-p buf)
+                  (with-current-buffer buf
+                    (let ((inhibit-read-only t)
+                          (buffer-undo-list t))
+                      (save-excursion
+                        (goto-char (point-min))
+                        (while-let ((m (text-property-search-forward 'openclaw-image id t)))
+                          (openclaw--show-image (prop-match-beginning m) data))))))))
+            (kill-buffer))
+          nil t t))))))
+
 (defun openclaw--insert-message (msg results)
   "Insert MSG, using RESULTS (from `openclaw--tool-results')."
   (let ((role (plist-get msg :role))
@@ -1989,7 +2062,7 @@ markup and URLs, so line and table widths match what the chat shows."
         (let (prev)
           (dolist (block content)
             (when (and (equal prev "text")
-                       (member (plist-get block :type) '("thinking" "toolCall")))
+                       (member (plist-get block :type) '("thinking" "toolCall" "image")))
               (insert "\n"))
             (pcase (plist-get block :type)
               ("text"
@@ -2009,7 +2082,7 @@ markup and URLs, so line and table widths match what the chat shows."
                   (openclaw--tool-summary (plist-get block :name) args) 'openclaw-tool
                   (concat (openclaw--tool-args-text args)
                           (and result (concat "\n\n" result))))))
-              ("image" (insert "[image]\n")))
+              ("image" (openclaw--insert-image block)))
             (setq prev (plist-get block :type))))))
       (openclaw--insert-attachment-lines
        (mapcar (lambda (m) (cons (plist-get m :fileName) (or (plist-get m :sizeBytes) 0)))

@@ -358,6 +358,70 @@ and an unclosed fence doesn't turn later messages into code."
        (should-not (memq 'markdown-pre-face (faces "after "))))))
   (openclaw-test--kill-chats))
 
+(defconst openclaw-test--png
+  (base64-decode-string
+   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC")
+  "A 1x1 PNG.")
+
+(defun openclaw-test--image-message ()
+  "An assistant reply with text and an image block."
+  (list (list :role "assistant"
+              :content (list '(:type "text" :text "Here it is:")
+                             '(:type "image" :artifactId "art1" :alt "shot.png"
+                               :mimeType "image/png")))))
+
+(ert-deftest openclaw-test-image-text-display ()
+  "Without image support an image is an [image] line, after a blank line."
+  (openclaw-test--with-gateway
+   (cl-letf (((symbol-function 'display-images-p) #'ignore))
+     (with-current-buffer (openclaw-test--open-chat "img" (openclaw-test--image-message))
+       (should-not (get-char-property (point-min) 'display))
+       (should (string-match-p "Here it is:\n\n\\[image\\]\n" (buffer-string)))
+       (should-not (openclaw-test--request "artifacts.download")))))
+  (openclaw-test--kill-chats))
+
+(ert-deftest openclaw-test-image-inline ()
+  "With image support an image is fetched once and shown in place of its line."
+  (openclaw-test--with-gateway
+   (let ((openclaw--image-cache (make-hash-table :test #'equal))
+         (openclaw-url "ws://gw.example:80/")
+         fetched)
+     (cl-letf (((symbol-function 'display-images-p) (lambda (&rest _) t))
+               ((symbol-function 'url-retrieve)
+                (lambda (url callback &rest _)
+                  (push url fetched)
+                  (with-temp-buffer
+                    (set-buffer-multibyte nil)
+                    (insert "HTTP/1.1 200 OK\nContent-Type: image/png\n\n" openclaw-test--png)
+                    (setq-local url-http-end-of-headers
+                                (save-excursion (goto-char (point-min))
+                                                (search-forward "\n\n")
+                                                (1- (point))))
+                    (funcall callback nil)))))
+       (with-current-buffer (openclaw-test--open-chat "img" (openclaw-test--image-message))
+         (should (string-match-p "Here it is:\n\n\\[image\\]\n" (buffer-string)))
+         (let ((req (openclaw-test--request "artifacts.download")))
+           (should (equal (plist-get (nth 1 req) :artifactId) "art1")))
+         (openclaw-test--reply "artifacts.download" '(:url "/api/media/art1?mediaTicket=t"))
+         (should (equal fetched '("http://gw.example:80/api/media/art1?mediaTicket=t")))
+         ;; Refontifying, as redisplay does, keeps it: markdown-mode's
+         ;; font-lock clears `display' text properties.
+         (font-lock-flush)
+         (font-lock-ensure)
+         (goto-char (point-min))
+         (search-forward "[image]")
+         (should (eq (car-safe (get-char-property (1- (point)) 'display)) 'image))
+         ;; A reload shows it again from the cache, without fetching.
+         (openclaw-chat-reload)
+         (openclaw-test--reply "chat.history" (list :messages (openclaw-test--image-message)))
+         (should-not (openclaw-test--request "artifacts.download"))
+         (font-lock-flush)
+         (font-lock-ensure)
+         (goto-char (point-min))
+         (search-forward "[image]")
+         (should (eq (car-safe (get-char-property (1- (point)) 'display)) 'image))))))
+  (openclaw-test--kill-chats))
+
 (ert-deftest openclaw-test-chat-final-ends-turn ()
   "A reply's final \"chat\" event ends the turn, even with no agent run
 (a command such as /compact), and fetches the stored messages."
