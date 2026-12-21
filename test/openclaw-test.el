@@ -154,8 +154,30 @@
                                        :arguments '(:command "ls"))
                                  (list :type "toolCall" :id "t2" :name "exec"
                                        :arguments '(:command "ls"))))))
-     (should (string-match-p "Let me re-run\\.\n\n⚙ Terminal\n~~~~\n[^⚙]*~~~~\n⚙ Terminal"
-                             (buffer-string)))))
+     ;; Expanded, a block's body has a blank line at each end.
+     (should (string-match-p "Let me re-run\\.\n\n⚙ Terminal\n~~~~\n\n[^⚙]*~~~~\n\n⚙ Terminal"
+                             (buffer-string)))
+     ;; Collapsed, both are hidden with it.
+     (goto-char (point-min))
+     (search-forward "⚙ Terminal")
+     (let ((body (overlay-get (seq-find (lambda (o) (overlay-get o 'openclaw-body))
+                                        (overlays-at (1- (point))))
+                              'openclaw-body)))
+       (should (= (overlay-start body) (1+ (point))))
+       (should (= (overlay-end body) (save-excursion (search-forward "⚙ Terminal")
+                                                     (line-beginning-position)))))))
+  (openclaw-test--kill-chats))
+
+(ert-deftest openclaw-test-streamed-blank-line-after-fold ()
+  "A streamed thinking block ends, like a stored one, with a hidden blank line."
+  (openclaw-test--with-gateway
+   (with-current-buffer (openclaw-test--open-chat "sa")
+     (openclaw--chat-on-event "agent" '(:sessionKey "sa" :stream "thinking" :data (:delta "Hmm.")))
+     (openclaw--chat-on-event "agent" '(:sessionKey "sa" :stream "tool" :data (:phase "start" :name "exec" :args (:command "ls"))))
+     (should (string-match-p "Thinking: Hmm\\.\n~~~~\n\nHmm\\.\n~~~~\n\n⚙ Terminal" (buffer-string)))
+     (goto-char (point-min))
+     (search-forward "⚙ Terminal")
+     (should (invisible-p (- (line-beginning-position) 1)))))
   (openclaw-test--kill-chats))
 
 (ert-deftest openclaw-test-streamed-blank-line-before-fold ()
@@ -1047,6 +1069,68 @@ as the reply is refilled, nor when the stored messages replace it."
      (openclaw--chat-on-event "agent" '(:sessionKey "k6" :stream "thinking" :data (:delta " three")))
      (should (string-match-p "two three" (buffer-string)))
      (should (overlay-buffer openclaw--live-fold))))
+  (openclaw-test--kill-chats))
+
+(ert-deftest openclaw-test-thinking-label ()
+  "A thinking header names its first sentence, cut to one line."
+  (with-temp-buffer
+    (setq fill-column 40)
+    (should (equal (openclaw--thinking-label "I'm checking x.  Then y.") "Thinking: I'm checking x."))
+    (should (equal (openclaw--thinking-label "**Planning the fix**\n\nFirst.") "Thinking: Planning the fix"))
+    (should (equal (openclaw--thinking-label "") "Thinking"))
+    (should (equal (openclaw--thinking-label "no end yet" t) "Thinking"))
+    ;; With the "▶ " before it, the header fits in `fill-column'.
+    (let ((long (openclaw--thinking-label (make-string 100 ?a))))
+      (should (= (string-width long) 38))
+      (should (string-suffix-p "…" long)))))
+
+(defun openclaw-test--thinking-body ()
+  "Lines of the first thinking block's body, without its fences."
+  (save-excursion
+    (goto-char (point-min))
+    (search-forward "Thinking")
+    (forward-line 2)
+    (let ((beg (point))
+          ;; A streamed block has no closing fence yet.
+          (end (if (search-forward "~~~~" openclaw--live-marker t)
+                   (line-beginning-position)
+                 openclaw--live-marker)))
+      (split-string (buffer-substring-no-properties beg end) "\n" t))))
+
+(ert-deftest openclaw-test-thinking-paragraph ()
+  "Stored thinking: a blank line under the header, then filled text."
+  (let ((text (mapconcat #'identity (make-list 8 "This is a long line of thinking.") " ")))
+    (openclaw-test--with-gateway
+     (with-current-buffer
+         (openclaw-test--open-chat
+          "th" (list (list :role "assistant" :content (list (list :type "thinking" :thinking text)))))
+       (goto-char (point-min))
+       (should (search-forward "Thinking: This is a long line of thinking.\n~~~~\n\nThis" nil t))
+       (let ((lines (openclaw-test--thinking-body)))
+         (should (> (length lines) 1))
+         (should (cl-every (lambda (l) (<= (string-width l) fill-column)) lines))))))
+  (openclaw-test--kill-chats))
+
+(ert-deftest openclaw-test-thinking-live ()
+  "Streamed thinking: header named once its first sentence is in, body filled."
+  (openclaw-test--with-gateway
+   (with-current-buffer (openclaw-test--open-chat "tl")
+     (cl-flet ((delta (d) (openclaw--chat-on-event
+                           "agent" `(:sessionKey "tl" :stream "thinking" :data (:delta ,d)))))
+       (delta "I'm checking")
+       (should (string-match-p "^Thinking$" (buffer-string)))
+       (delta " the code. ")
+       (dotimes (_ 8) (delta "This is a long line of thinking. "))
+       (should (string-match-p "^Thinking: I'm checking the code\\.$" (buffer-string)))
+       ;; Still read-only and its header still toggles the body.
+       (goto-char (point-min))
+       (search-forward "Thinking: ")
+       (should (get-text-property (point) 'read-only))
+       (openclaw-chat-toggle-fold)
+       (should-not (overlay-get openclaw--live-fold 'invisible))
+       (let ((lines (openclaw-test--thinking-body)))
+         (should (string-prefix-p "I'm checking the code. This is" (car lines)))
+         (should (cl-every (lambda (l) (<= (string-width l) fill-column)) lines))))))
   (openclaw-test--kill-chats))
 
 (ert-deftest openclaw-test-stream-split-list ()

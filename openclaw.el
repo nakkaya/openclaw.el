@@ -1101,6 +1101,10 @@ Requires the operator.admin scope."
   "Stream of the last live delta inserted, to start new blocks.")
 (defvar-local openclaw--live-fold nil
   "Body overlay of the thinking block being streamed.")
+(defvar-local openclaw--live-thinking nil
+  "Text of the thinking block being streamed, before filling.")
+(defvar-local openclaw--live-thinking-start nil
+  "Start of the shown text of the thinking block being streamed.")
 (defvar-local openclaw--live-tools nil
   "Running tool calls: list of (ID BEG END SHOWN), its line's markers and time.")
 
@@ -1772,15 +1776,40 @@ BODY-FACE, if non-nil, is the face of the body text."
         (width (apply #'max 0 (mapcar #'string-width (split-string body "\n")))))
     (insert openclaw--body-fence)
     (let ((text-start (point)))
-      (insert (propertize body 'font-lock-face body-face))
+      ;; Expanded, a blank line sets the body off at each end.
+      (insert "\n" (propertize body 'font-lock-face body-face))
       (unless (bolp) (insert "\n"))
       ;; Only the text, not the fences: when collapsed, the next line
       ;; is drawn with the prefix of the hidden body's first character
       ;; (see `openclaw-chat-toggle-fold').
       (when (> width fill-column)
         (put-text-property text-start (point) 'openclaw-width width)))
-    (insert openclaw--body-fence)
+    (insert openclaw--body-fence "\n")
     (move-overlay ov start (point))))
+
+(defun openclaw--thinking-label (text &optional complete)
+  "Header of a thinking block with TEXT: \"Thinking: \" and its first sentence.
+Cut to fit in `fill-column' after the \"▶ \".  With COMPLETE, only a
+finished first sentence or line counts, else the header is \"Thinking\"."
+  (let* ((text (string-trim (replace-regexp-in-string "\\*\\*" "" text)))
+         (first (cond ((string-match "\\`\\(.*?[.!?]\\)\\(?:[ \t]\\|$\\)" text)
+                       (match-string 1 text))
+                      ((string-match "\\`\\(.*\\)\n" text) (match-string 1 text))
+                      ((not complete) text))))
+    (if (or (null first) (string-blank-p first))
+        "Thinking"
+      (truncate-string-to-width (concat "Thinking: " (string-trim first))
+                                (- fill-column 2) nil nil "…"))))
+
+(defun openclaw--thinking-body (text)
+  "TEXT of a thinking block filled to `fill-column'."
+  (let ((width fill-column))
+    (with-temp-buffer
+      (insert (string-trim text))
+      (let ((fill-column width)
+            (sentence-end-double-space nil))
+        (fill-region (point-min) (point-max)))
+      (buffer-string))))
 
 (defun openclaw--close-fences (text)
   "Return TEXT with a closing fence added if a code fence is left open.
@@ -2082,8 +2111,11 @@ the [image] line under the image instead."
                  (unless (string-empty-p text)
                    (when prev (insert "\n"))
                    (insert (openclaw--format (concat text "\n"))))))
-              ("thinking" (openclaw--insert-fold "Thinking" 'openclaw-thinking
-                                                 (plist-get block :thinking) 'openclaw-thinking))
+              ("thinking" (let ((text (or (plist-get block :thinking) "")))
+                            (openclaw--insert-fold (openclaw--thinking-label text)
+                                                   'openclaw-thinking
+                                                   (openclaw--thinking-body text)
+                                                   'openclaw-thinking)))
               ("toolCall"
                (let ((args (plist-get block :arguments))
                      (result (gethash (plist-get block :id) results)))
@@ -2514,7 +2546,7 @@ FN gets non-nil when STREAM differs from the previous one (a new block)."
             (setq openclaw--turn-start (point-marker)))
           ;; Hide the newline that ends a streamed thinking block too.
           (when openclaw--live-fold
-            (insert openclaw--body-fence)   ; close the streamed body
+            (insert openclaw--body-fence "\n")   ; close the streamed body
             ;; Markdown rescans from the blank line before a change; one
             ;; inside the body would take this fence for an opening one.
             (syntax-ppss-flush-cache (overlay-start openclaw--live-fold))
@@ -2533,6 +2565,22 @@ FN gets non-nil when STREAM differs from the previous one (a new block)."
         (openclaw--center start (point))))
     (openclaw--update-gap)
     (openclaw--restore-views views)))
+
+(defun openclaw--live-thinking-label ()
+  "Name the streamed thinking block's header once its first sentence is in."
+  (let* ((body (overlay-start openclaw--live-fold))
+         (beg (save-excursion (goto-char body) (line-beginning-position 0)))
+         (head (seq-find (lambda (o) (eq (overlay-get o 'openclaw-body) openclaw--live-fold))
+                         (overlays-in beg body)))
+         (label (openclaw--thinking-label openclaw--live-thinking t)))
+    (unless (or (null head) (equal label (buffer-substring-no-properties beg (1- body))))
+      (save-excursion
+        (goto-char beg)
+        (delete-region beg (1- body))
+        (insert (propertize label 'font-lock-face 'openclaw-thinking
+                            'read-only t 'front-sticky t 'rear-nonsticky t)))
+      (move-overlay head beg (+ beg (length label)))
+      (openclaw--center beg (+ beg (length label) 1)))))
 
 (defun openclaw--chat-tool-done (id)
   "Remove the live line of the finished tool call ID.
@@ -2610,11 +2658,18 @@ Clients other than the run's get its tool calls as \"session.tool\"."
                            (lambda (new)
                              (when new
                                (setq openclaw--live-fold
-                                     (openclaw--fold-start "Thinking" 'openclaw-thinking))
-                               (insert openclaw--body-fence))
-                             (insert (propertize d 'font-lock-face 'openclaw-thinking))
+                                     (openclaw--fold-start "Thinking" 'openclaw-thinking)
+                                     openclaw--live-thinking "")
+                               (insert openclaw--body-fence "\n")
+                               (setq openclaw--live-thinking-start (point-marker)))
+                             ;; Refill the text so far and replace the shown one.
+                             (setq openclaw--live-thinking (concat openclaw--live-thinking d))
+                             (delete-region openclaw--live-thinking-start (point))
+                             (insert (propertize (openclaw--thinking-body openclaw--live-thinking)
+                                                 'font-lock-face 'openclaw-thinking))
                              (move-overlay openclaw--live-fold
-                                           (overlay-start openclaw--live-fold) (point))))))
+                                           (overlay-start openclaw--live-fold) (point))
+                             (openclaw--live-thinking-label)))))
             ("tool" (pcase (plist-get data :phase)
                       ((or "start" 'nil)
                        (let ((id (plist-get data :toolCallId))
