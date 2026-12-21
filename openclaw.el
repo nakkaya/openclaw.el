@@ -1582,29 +1582,34 @@ TEXT as is if MODE isn't available."
 (defun openclaw--tool-args-body (tool args)
   "ARGS of a call to TOOL as text: one per line, code as is, highlighted.
 A lone string field (e.g. a command) is shown alone; a title shown in
-the header is left out."
-  (cond ((stringp args) args)
-        ((and (= (length args) 2) (stringp (cadr args)))
-         (openclaw--fontify (cadr args) (openclaw--arg-mode tool (car args) args)))
-        (t
-         (mapconcat
-          (lambda (kv)
-            (let ((name (substring (symbol-name (car kv)) 1))
-                  (v (cadr kv)))
-              (cond ((stringp v)
-                     (let ((text (openclaw--fontify v (openclaw--arg-mode tool (car kv) args))))
+the header is left out.  Prose, a line in no language, is filled."
+  (cl-flet ((text (key v width)
+              (let ((mode (openclaw--arg-mode tool key args)))
+                (if (or mode (string-search "\n" v))
+                    (openclaw--fontify v mode)
+                  (openclaw--fill-text v width)))))
+    (cond ((stringp args) args)
+          ((and (= (length args) 2) (stringp (cadr args)))
+           (text (car args) (cadr args) fill-column))
+          (t
+           (mapconcat
+            (lambda (kv)
+              (let ((name (substring (symbol-name (car kv)) 1))
+                    (v (cadr kv)))
+                (cond ((stringp v)
                        (if (or (string-search "\n" v) (> (length v) 60))
-                           (concat name ":\n" (openclaw--indent text))
-                         (concat name ": " text))))
-                    ((consp v)
-                     (concat name ":\n"
-                             (openclaw--indent (or (openclaw--json-text (json-encode v))
-                                                   (format "%S" v)))))
-                    (t (format "%s: %s" name v)))))
-          (seq-remove (lambda (kv) (and (eq (car kv) :title)
-                                        (assoc tool openclaw--tool-labels)))
-                      (seq-partition args 2))
-          "\n"))))
+                           (concat name ":\n"
+                                   (openclaw--indent (text (car kv) v (- fill-column 2))))
+                         (concat name ": " (text (car kv) v fill-column))))
+                      ((consp v)
+                       (concat name ":\n"
+                               (openclaw--indent (or (openclaw--json-text (json-encode v))
+                                                     (format "%S" v)))))
+                      (t (format "%s: %s" name v)))))
+            (seq-remove (lambda (kv) (and (eq (car kv) :title)
+                                          (assoc tool openclaw--tool-labels)))
+                        (seq-partition args 2))
+            "\n")))))
 
 (defun openclaw--result-text (v)
   "Result value V as text: JSON indented like jq, other strings as is."
@@ -1649,16 +1654,17 @@ value, and its status unless completed."
         (string-join (nreverse parts) "\n\n")))))
 
 (defun openclaw--tool-summary (name args)
-  "One-line summary of a call to tool NAME with ARGS."
-  (if-let* ((label (cdr (assoc name openclaw--tool-labels))))
-      (if-let* ((title (plist-get args :title))
-                ((stringp title)))
-          (format "⚙ %s: %s" label title)
-        (concat "⚙ " label))
-    (format "⚙ %s %s" name
-            (truncate-string-to-width
-             (replace-regexp-in-string "[\n ]+" " " (openclaw--tool-args-text args))
-             100 nil nil "…"))))
+  "One-line summary of a call to tool NAME with ARGS.
+Cut to fit in `fill-column' after the \"▶ \"."
+  (truncate-string-to-width
+   (if-let* ((label (cdr (assoc name openclaw--tool-labels))))
+       (if-let* ((title (plist-get args :title))
+                 ((stringp title)))
+           (format "⚙ %s: %s" label title)
+         (concat "⚙ " label))
+     (format "⚙ %s %s" name
+             (replace-regexp-in-string "[\n ]+" " " (openclaw--tool-args-text args))))
+   (- fill-column 2) nil nil "…"))
 
 ;;;;; Folds: collapsed blocks toggled with RET/TAB/mouse, like agent-shell.
 ;; Overlays rather than text properties: markdown-mode lets font-lock
@@ -1938,15 +1944,19 @@ finished first sentence or line counts, else the header is \"Thinking\"."
       (truncate-string-to-width (concat "Thinking: " (string-trim first))
                                 (- fill-column 2) nil nil "…"))))
 
-(defun openclaw--thinking-body (text)
-  "TEXT of a thinking block filled to `fill-column'."
-  (let ((width fill-column))
+(defun openclaw--fill-text (text &optional width)
+  "TEXT filled to WIDTH, by default `fill-column'."
+  (let ((width (or width fill-column)))
     (with-temp-buffer
-      (insert (string-trim text))
+      (insert text)
       (let ((fill-column width)
             (sentence-end-double-space nil))
         (fill-region (point-min) (point-max)))
       (buffer-string))))
+
+(defun openclaw--thinking-body (text)
+  "TEXT of a thinking block filled to `fill-column'."
+  (openclaw--fill-text (string-trim text)))
 
 (defun openclaw--close-fences (text)
   "Return TEXT with a closing fence added if a code fence is left open.

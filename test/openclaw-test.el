@@ -157,6 +157,30 @@
   (should (equal (substring-no-properties (openclaw--tool-args-body "x" '(:ids ("a" "b"))))
                  "ids:\n  [\n    \"a\",\n    \"b\"\n  ]")))
 
+(ert-deftest openclaw-test-tool-prose ()
+  "A tool header fits one line; prose arguments are filled, code isn't."
+  (let ((long (mapconcat #'identity (make-list 6 "Working on it: one two three.") " ")))
+    (with-temp-buffer
+      (setq fill-column 40)
+      (let ((head (openclaw--tool-summary "sessions_yield" (list :acknowledgment long))))
+        (should (= (string-width head) 38))
+        (should (string-suffix-p "…" head)))
+      (should (string-suffix-p "…" (openclaw--tool-summary "exec" (list :title long))))
+      (cl-flet ((lines (s) (split-string (substring-no-properties s) "\n")))
+        (let ((alone (lines (openclaw--tool-args-body "sessions_yield" (list :acknowledgment long)))))
+          (should (> (length alone) 1))
+          (should (cl-every (lambda (l) (<= (string-width l) 40)) alone)))
+        (let ((block (lines (openclaw--tool-args-body "m" (list :to "x" :message long)))))
+          (should (equal (car block) "to: x"))
+          (should (equal (cadr block) "message:"))
+          (should (string-prefix-p "  Working" (nth 2 block)))
+          (should (cl-every (lambda (l) (<= (string-width l) 40)) block)))
+        ;; Code and multi-line text keep their lines.
+        (should (equal (lines (openclaw--tool-args-body "exec" (list :command long)))
+                       (list long)))
+        (should (equal (lines (openclaw--tool-args-body "write" (list :content (concat long "\nx"))))
+                       (list long "x")))))))
+
 (ert-deftest openclaw-test-tool-result-body ()
   "Tool results: JSON indented like jq; code-mode results without the noise."
   (cl-flet ((body (s) (substring-no-properties (openclaw--tool-result-body s))))
