@@ -511,6 +511,9 @@ shrunk or stripped of its brackets.  Footnotes in prose still are."
 
 (ert-deftest openclaw-test-tool-summary ()
   (should (equal (openclaw--tool-summary "exec" '(:command "ls -la")) "⚙ Terminal"))
+  ;; A code-mode cell's title names the step.
+  (should (equal (openclaw--tool-summary "exec" '(:title "Read the code" :code "x"))
+                 "⚙ Terminal: Read the code"))
   (should (equal (openclaw--tool-summary "web_search" '(:query "q")) "⚙ Search"))
   (should (equal (openclaw--tool-summary "tool_call" '(:id "mcp:x" :args (:a 1))) "⚙ Tool Call"))
   (should (equal (openclaw--tool-summary "tool_search" '(:query "q")) "⚙ Tool Search"))
@@ -1229,6 +1232,54 @@ closing fence looked like an opening one."
      (should (equal openclaw--live-stream "tool"))
      (should (= 2 (cl-count-if (lambda (o) (overlay-get o 'openclaw-body))
                                (overlays-in openclaw--turn-start openclaw--live-marker))))))
+  (openclaw-test--kill-chats))
+
+(ert-deftest openclaw-test-live-tools-running-only ()
+  "Live tool lines show the running calls; each goes when its result arrives."
+  (openclaw-test--with-gateway
+   (with-current-buffer (openclaw-test--open-chat "lt")
+     (setq-local openclaw-tool-min-time 0)
+     (cl-flet ((tool (phase id name)
+                 (openclaw--chat-on-event
+                  "session.tool"
+                  `(:sessionKey "lt" :stream "tool"
+                    :data (:phase ,phase :toolCallId ,id :name ,name :args (:command "ls")))))
+               (shown () (let ((s (buffer-substring openclaw--turn-start openclaw--live-marker)))
+                           (list (string-match-p "⚙ one" s) (string-match-p "⚙ two" s)))))
+       (openclaw--chat-on-event "agent" '(:sessionKey "lt" :stream "thinking" :data (:delta "hm")))
+       (tool "start" "a" "one")
+       (tool "start" "b" "two")
+       (should (cl-every #'identity (shown)))
+       (tool "update" "a" "one")
+       (tool "result" "a" "one")
+       (should-not (car (shown)))
+       (should (cadr (shown)))
+       (tool "result" "b" "two")
+       (should (equal (shown) '(nil nil)))
+       ;; The thinking block stays.
+       (should (string-match-p "Thinking"
+                               (buffer-substring openclaw--turn-start openclaw--live-marker))))))
+  (openclaw-test--kill-chats))
+
+(ert-deftest openclaw-test-live-tools-min-time ()
+  "A quick tool's line stays `openclaw-tool-min-time' seconds, then goes."
+  (openclaw-test--with-gateway
+   (with-current-buffer (openclaw-test--open-chat "lm")
+     (let ((openclaw-tool-min-time 1) timers)
+       (cl-letf (((symbol-function 'run-at-time)
+                  (lambda (secs _repeat fn &rest args) (push (list secs fn args) timers))))
+         (openclaw--chat-on-event
+          "session.tool" '(:sessionKey "lm" :stream "tool"
+                           :data (:phase "start" :toolCallId "q" :name "quick" :args (:x 1))))
+         (openclaw--chat-on-event
+          "session.tool" '(:sessionKey "lm" :stream "tool"
+                           :data (:phase "result" :toolCallId "q" :name "quick")))
+         (should (string-match-p "⚙ quick" (buffer-substring openclaw--turn-start openclaw--live-marker)))
+         (should (= 1 (length timers)))
+         (should (< 0 (car (car timers)) 1.01))
+         (apply (nth 1 (car timers)) (nth 2 (car timers)))
+         (should-not (string-match-p "⚙ quick"
+                                     (buffer-substring openclaw--turn-start openclaw--live-marker)))))))
   (openclaw-test--kill-chats))
 
 ;;;; Sending

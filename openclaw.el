@@ -126,6 +126,10 @@ When nil, use the name the gateway reports for the session's agent."
 When nil, use the gateway owner's display name, or \"You\" without one."
   :type '(choice (const nil) string))
 
+(defcustom openclaw-tool-min-time 1.0
+  "Seconds a running tool's line stays at least, so quick ones don't flash."
+  :type 'number)
+
 (defcustom openclaw-fill-column 80
   "Column at which chat text is filled, regardless of `fill-column'."
   :type 'natnum)
@@ -1097,6 +1101,8 @@ Requires the operator.admin scope."
   "Stream of the last live delta inserted, to start new blocks.")
 (defvar-local openclaw--live-fold nil
   "Body overlay of the thinking block being streamed.")
+(defvar-local openclaw--live-tools nil
+  "Running tool calls: list of (ID BEG END SHOWN), its line's markers and time.")
 
 (defvar-local openclaw--history-cursor nil
   "Gateway cursor after the last fetched message, to fetch only newer ones.")
@@ -1504,7 +1510,10 @@ Their arguments (whole scripts, long queries) make poor one-liners.")
 (defun openclaw--tool-summary (name args)
   "One-line summary of a call to tool NAME with ARGS."
   (if-let* ((label (cdr (assoc name openclaw--tool-labels))))
-      (concat "⚙ " label)
+      (if-let* ((title (plist-get args :title))
+                ((stringp title)))
+          (format "⚙ %s: %s" label title)
+        (concat "⚙ " label))
     (format "⚙ %s %s" name
             (truncate-string-to-width
              (replace-regexp-in-string "[\n ]+" " " (openclaw--tool-args-text args))
@@ -2390,7 +2399,8 @@ Windows scrolled back into the transcript keep their place."
     (openclaw--show-attachments)
     ;; The overlays are gone, the streamed thinking block's included.
     (setq openclaw--live-stream nil
-          openclaw--live-fold nil)
+          openclaw--live-fold nil
+          openclaw--live-tools nil)
     (goto-char (if in-input
                    (min (point-max) (+ openclaw--input-marker here))
                  (openclaw--line-col-pos here)))
@@ -2479,7 +2489,8 @@ formatted; without a usable cursor, reload the whole transcript."
       (set-marker openclaw--turn-start nil))
     (setq openclaw--turn-start nil
           openclaw--live-stream nil
-          openclaw--live-fold nil)
+          openclaw--live-fold nil
+          openclaw--live-tools nil)
     (openclaw--update-gap)
     (openclaw--restore-views views)
     ;; After restoring: views are kept by line, which a trim would shift.
@@ -2522,6 +2533,34 @@ FN gets non-nil when STREAM differs from the previous one (a new block)."
         (openclaw--center start (point))))
     (openclaw--update-gap)
     (openclaw--restore-views views)))
+
+(defun openclaw--chat-tool-done (id)
+  "Remove the live line of the finished tool call ID.
+Only running tools show; the stored turn, drawn when it ends, has all.
+A line stays at least `openclaw-tool-min-time' seconds."
+  (when-let* ((entry (assoc id openclaw--live-tools)))
+    (let ((left (- (+ (nth 3 entry) openclaw-tool-min-time) (float-time))))
+      (if (> left 0)
+          (run-at-time left nil #'openclaw--chat-tool-remove (current-buffer) entry)
+        (openclaw--chat-tool-remove (current-buffer) entry)))))
+
+(defun openclaw--chat-tool-remove (buf entry)
+  "Remove the live tool line of ENTRY (see `openclaw--live-tools') in BUF."
+  (when (and (buffer-live-p buf)
+             (memq entry (buffer-local-value 'openclaw--live-tools buf)))
+    (with-current-buffer buf
+      (setq openclaw--live-tools (delq entry openclaw--live-tools))
+      (let ((inhibit-read-only t)
+            (buffer-undo-list t)
+            (beg (nth 1 entry))
+            (end (nth 2 entry))
+            (views (openclaw--views)))
+        (remove-overlays beg end 'openclaw t)
+        (delete-region beg end)
+        (set-marker beg nil)
+        (set-marker end nil)
+        (openclaw--update-gap)
+        (openclaw--restore-views views)))))
 
 (defun openclaw--update-gap ()
   "Keep a blank line between the transcript and the prompt.
@@ -2576,15 +2615,22 @@ Clients other than the run's get its tool calls as \"session.tool\"."
                              (insert (propertize d 'font-lock-face 'openclaw-thinking))
                              (move-overlay openclaw--live-fold
                                            (overlay-start openclaw--live-fold) (point))))))
-            ("tool" (when (member (plist-get data :phase) '("start" nil))
-                      (let ((name (plist-get data :name))
-                            (args (plist-get data :args)))
-                        (openclaw--chat-live
-                         "tool"
-                         (lambda (_)
-                           (openclaw--insert-fold (openclaw--tool-summary name args)
-                                                  'openclaw-tool
-                                                  (openclaw--tool-args-text args)))))))
+            ("tool" (pcase (plist-get data :phase)
+                      ((or "start" 'nil)
+                       (let ((id (plist-get data :toolCallId))
+                             (name (plist-get data :name))
+                             (args (plist-get data :args)))
+                         (openclaw--chat-live
+                          "tool"
+                          (lambda (_)
+                            (let ((beg (point-marker)))
+                              (openclaw--insert-fold (openclaw--tool-summary name args)
+                                                     'openclaw-tool
+                                                     (openclaw--tool-args-text args))
+                              (when id
+                                (push (list id beg (point-marker) (float-time))
+                                      openclaw--live-tools)))))))
+                      ("result" (openclaw--chat-tool-done (plist-get data :toolCallId)))))
             ("lifecycle" (pcase (plist-get data :phase)
                            ("start" (openclaw--set-busy t))
                            ("model"
