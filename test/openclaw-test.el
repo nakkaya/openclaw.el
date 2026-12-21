@@ -143,6 +143,58 @@
                                (overlays-in (point-min) (point-max)))))))
   (openclaw-test--kill-chats))
 
+(ert-deftest openclaw-test-tool-args-body ()
+  "Tool arguments: one per line, code as real text, highlighted."
+  (let ((body (openclaw--tool-args-body "exec" '(:title "T" :code "const a = 1;\nreturn a;"))))
+    ;; The title is in the header already.
+    (should (equal (substring-no-properties body) "code:\n  const a = 1;\n  return a;"))
+    (should (get-text-property (string-search "const" body) 'font-lock-face body)))
+  (should (equal (substring-no-properties (openclaw--tool-args-body "exec" '(:command "ls -la")))
+                 "ls -la"))
+  (should (equal (substring-no-properties
+                  (openclaw--tool-args-body "remote_exec" '(:host "h" :wait 20 :command "ls")))
+                 "host: h\nwait: 20\ncommand: ls"))
+  (should (equal (substring-no-properties (openclaw--tool-args-body "x" '(:ids ("a" "b"))))
+                 "ids:\n  [\n    \"a\",\n    \"b\"\n  ]")))
+
+(ert-deftest openclaw-test-tool-result-body ()
+  "Tool results: JSON indented like jq; code-mode results without the noise."
+  (cl-flet ((body (s) (substring-no-properties (openclaw--tool-result-body s))))
+    (should (equal (body "{\"a\":1,\"b\":\"x\"}") "{\n  \"a\": 1,\n  \"b\": \"x\"\n}"))
+    (should (equal (body "plain output\n") "plain output\n"))
+    (let ((cell "{\"status\":\"completed\",\"replaySafe\":false,\"telemetry\":{\"n\":1},\"output\":[{\"type\":\"text\",\"text\":\"{\\\"name\\\":\\\"x\\\"}\"}],\"value\":null}"))
+      (should (equal (body cell) "{\n  \"name\": \"x\"\n}")))
+    (should (equal (body "{\"status\":\"completed\",\"telemetry\":{},\"output\":[],\"value\":\"one\\ntwo\"}")
+                   "one\ntwo"))
+    (should (equal (body "{\"status\":\"completed\",\"telemetry\":{},\"output\":[],\"value\":{\"k\":true}}")
+                   "{\n  \"k\": true\n}"))
+    (should (equal (body "{\"status\":\"failed\",\"telemetry\":{},\"error\":\"boom\"}")
+                   "status: failed\n\nboom"))))
+
+(ert-deftest openclaw-test-tool-fold-highlighted ()
+  "A stored tool call's expanded body keeps its highlighting."
+  (openclaw-test--with-gateway
+   (with-current-buffer (openclaw-test--open-chat "hl")
+     (openclaw--chat-render
+      (list (list :role "assistant"
+                  :content (list (list :type "toolCall" :id "t1" :name "exec"
+                                       :arguments '(:title "T" :code "const a = 1;"))))
+            (list :role "toolResult" :toolCallId "t1" :content "{\"a\":1}")))
+     (goto-char (point-min))
+     (search-forward "const")
+     (should (get-text-property (match-beginning 0) 'font-lock-face))
+     (should (search-forward "{\n  \"a\": 1\n}" nil t))
+     ;; Shown, too, when markdown-mode paints code blocks itself.
+     (setq-local markdown-fontify-code-blocks-natively t)
+     (font-lock-ensure)
+     (goto-char (point-min))
+     (search-forward "const")
+     (should (eq (get-text-property (match-beginning 0) 'face) 'font-lock-keyword-face))
+     ;; The output reads apart from the code.
+     (search-forward "{\n")
+     (should (eq (get-text-property (match-beginning 0) 'face) 'openclaw-tool-output))))
+  (openclaw-test--kill-chats))
+
 (ert-deftest openclaw-test-blank-line-before-fold ()
   "A block following reply text is one blank line below it."
   (openclaw-test--with-gateway

@@ -93,6 +93,7 @@
 (require 'mailcap)
 (require 'text-property-search)
 (require 'url)
+(require 'json)
 (defvar url-http-end-of-headers)
 
 (defgroup openclaw nil
@@ -1092,6 +1093,8 @@ Requires the operator.admin scope."
   "Face for thinking text.")
 (defface openclaw-tool '((t :inherit font-lock-comment-face))
   "Face for tool calls.")
+(defface openclaw-tool-output '((t :inherit default))
+  "Face for tool output, apart from the code that made it.")
 
 (defvar-local openclaw--input-marker nil
   "Start of the editable input area.")
@@ -1190,7 +1193,9 @@ Prose is filled to `fill-column'; tables and code extend sideways."
                                                   markdown-regex-pandoc-inline-footnote))
                             (cons (openclaw--outside-code (car k)) (cdr k))
                           k))
-                      markdown-mode-font-lock-keywords))
+                      (append markdown-mode-font-lock-keywords
+                              ;; Last, over markdown-mode's code faces.
+                              '((openclaw--apply-code-faces)))))
   ;; A plain URL doesn't end in emphasis or punctuation, as in GFM:
   ;; markdown-mode's own pattern would open **https://x.y/a**. with
   ;; the "**." included.  Used both to highlight and to follow URLs.
@@ -1511,6 +1516,138 @@ E.g. a remote job's report: its provenance is \"internal_system\"."
   "Header labels for tools whose arguments are shown only when expanded.
 Their arguments (whole scripts, long queries) make poor one-liners.")
 
+(defun openclaw--fontify (text mode)
+  "TEXT highlighted as MODE would, in `font-lock-face' properties.
+TEXT as is if MODE isn't available."
+  (if (not (fboundp mode))
+      text
+    (condition-case nil
+        (with-current-buffer (get-buffer-create (format " *openclaw-fontify: %s*" mode))
+          (let ((inhibit-read-only t))
+            (erase-buffer)
+            (unless (eq major-mode mode) (delay-mode-hooks (funcall mode)))
+            (insert text)
+            (font-lock-ensure)
+            (let ((s (buffer-substring-no-properties (point-min) (point-max)))
+                  (pos (point-min)))
+              (while (< pos (point-max))
+                (let ((next (next-single-property-change pos 'face nil (point-max))))
+                  (when-let* ((face (get-text-property pos 'face)))
+                    (add-text-properties (1- pos) (1- next)
+                                         (list 'font-lock-face face 'openclaw-face face) s))
+                  (setq pos next)))
+              s)))
+      (error text))))
+
+(defun openclaw--apply-code-faces (limit)
+  "Font-lock matcher: show text highlighted by \`openclaw--fontify' up to LIMIT.
+`markdown-mode' paints fenced blocks, tool bodies included, over it."
+  (let ((pos (point)))
+    (while (< pos limit)
+      (let ((next (next-single-property-change pos 'openclaw-face nil limit)))
+        (when-let* ((face (get-text-property pos 'openclaw-face)))
+          (put-text-property pos next 'face face))
+        (setq pos next))))
+  nil)
+
+(defun openclaw--json-text (s)
+  "S indented like jq and highlighted, if a JSON object or array; else nil."
+  (when (string-match-p "\\`[ \t\n]*[[{]" s)
+    (condition-case nil
+        (with-temp-buffer
+          (insert s)
+          (json-pretty-print (point-min) (point-max))
+          (openclaw--fontify (string-trim (buffer-string))
+                             (if (fboundp 'js-json-mode) 'js-json-mode 'js-mode)))
+      (error nil))))
+
+(defun openclaw--path-mode (path)
+  "Major mode for a file at PATH, from `auto-mode-alist'."
+  (let ((mode (assoc-default path auto-mode-alist #'string-match)))
+    (if (consp mode) (car mode) mode)))
+
+(defun openclaw--arg-mode (tool key args)
+  "Major mode to highlight argument KEY of a call to TOOL with ARGS."
+  (pcase key
+    (:code (if (equal tool "repl_eval") 'clojure-mode 'js-mode))
+    (:command 'sh-mode)
+    ((or :sql :query) (and (equal tool "sql_query") 'sql-mode))
+    ((or :content :newText :oldText)
+     (when-let* ((path (plist-get args :path))) (openclaw--path-mode path)))))
+
+(defun openclaw--indent (s)
+  "S with each line indented two spaces."
+  (replace-regexp-in-string "^" "  " s))
+
+(defun openclaw--tool-args-body (tool args)
+  "ARGS of a call to TOOL as text: one per line, code as is, highlighted.
+A lone string field (e.g. a command) is shown alone; a title shown in
+the header is left out."
+  (cond ((stringp args) args)
+        ((and (= (length args) 2) (stringp (cadr args)))
+         (openclaw--fontify (cadr args) (openclaw--arg-mode tool (car args) args)))
+        (t
+         (mapconcat
+          (lambda (kv)
+            (let ((name (substring (symbol-name (car kv)) 1))
+                  (v (cadr kv)))
+              (cond ((stringp v)
+                     (let ((text (openclaw--fontify v (openclaw--arg-mode tool (car kv) args))))
+                       (if (or (string-search "\n" v) (> (length v) 60))
+                           (concat name ":\n" (openclaw--indent text))
+                         (concat name ": " text))))
+                    ((consp v)
+                     (concat name ":\n"
+                             (openclaw--indent (or (openclaw--json-text (json-encode v))
+                                                   (format "%S" v)))))
+                    (t (format "%s: %s" name v)))))
+          (seq-remove (lambda (kv) (and (eq (car kv) :title)
+                                        (assoc tool openclaw--tool-labels)))
+                      (seq-partition args 2))
+          "\n"))))
+
+(defun openclaw--result-text (v)
+  "Result value V as text: JSON indented like jq, other strings as is."
+  (if (stringp v)
+      (or (openclaw--json-text v) v)
+    (or (ignore-errors (openclaw--json-text (json-serialize v))) (format "%S" v))))
+
+(defun openclaw--tool-result-body (text)
+  "Tool result TEXT for display, in face \`openclaw-tool-output'.
+JSON is indented like jq.  A code-mode result shows only its output and
+value, and its status unless completed."
+  (let ((s (openclaw--tool-result-text text))
+        (pos 0))
+    ;; Under its highlighting, if any; shown by \`openclaw--apply-code-faces'.
+    (while (< pos (length s))
+      (let ((next (or (next-single-property-change pos 'openclaw-face s) (length s))))
+        (unless (get-text-property pos 'openclaw-face s)
+          (add-text-properties pos next '(font-lock-face openclaw-tool-output
+                                          openclaw-face openclaw-tool-output)
+                               s))
+        (setq pos next)))
+    s))
+
+(defun openclaw--tool-result-text (text)
+  "Tool result TEXT as text: see \`openclaw--tool-result-body'."
+  (let ((obj (and (string-prefix-p "{" (string-trim-left text))
+                  (ignore-errors (json-parse-string text :object-type 'alist)))))
+    (if (not (and (consp obj) (assq 'telemetry obj)))
+        (openclaw--result-text text)
+      (let ((status (alist-get 'status obj))
+            parts)
+        (unless (equal status "completed")
+          (push (format "status: %s" status) parts))
+        (dolist (key '(error output value))
+          (let ((v (alist-get key obj)))
+            (cond ((memq v '(nil :null)))
+                  ((eq key 'output)
+                   (seq-doseq (o v)
+                     (when-let* ((s (and (consp o) (alist-get 'text o))))
+                       (push (openclaw--result-text s) parts))))
+                  (t (push (openclaw--result-text v) parts)))))
+        (string-join (nreverse parts) "\n\n")))))
+
 (defun openclaw--tool-summary (name args)
   "One-line summary of a call to tool NAME with ARGS."
   (if-let* ((label (cdr (assoc name openclaw--tool-labels))))
@@ -1777,7 +1914,7 @@ BODY-FACE, if non-nil, is the face of the body text."
     (insert openclaw--body-fence)
     (let ((text-start (point)))
       ;; Expanded, a blank line sets the body off at each end.
-      (insert "\n" (propertize body 'font-lock-face body-face))
+      (insert "\n" (if body-face (propertize body 'font-lock-face body-face) body))
       (unless (bolp) (insert "\n"))
       ;; Only the text, not the fences: when collapsed, the next line
       ;; is drawn with the prefix of the hidden body's first character
@@ -2121,8 +2258,8 @@ the [image] line under the image instead."
                      (result (gethash (plist-get block :id) results)))
                  (openclaw--insert-fold
                   (openclaw--tool-summary (plist-get block :name) args) 'openclaw-tool
-                  (concat (openclaw--tool-args-text args)
-                          (and result (concat "\n\n" result))))))
+                  (concat (openclaw--tool-args-body (plist-get block :name) args)
+                          (and result (concat "\n\n" (openclaw--tool-result-body result)))))))
               ("image" (openclaw--insert-image block)))
             (setq prev (plist-get block :type))))))
       (openclaw--insert-attachment-lines
@@ -2681,7 +2818,7 @@ Clients other than the run's get its tool calls as \"session.tool\"."
                             (let ((beg (point-marker)))
                               (openclaw--insert-fold (openclaw--tool-summary name args)
                                                      'openclaw-tool
-                                                     (openclaw--tool-args-text args))
+                                                     (openclaw--tool-args-body name args))
                               (when id
                                 (push (list id beg (point-marker) (float-time))
                                       openclaw--live-tools)))))))
