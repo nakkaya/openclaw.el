@@ -674,6 +674,7 @@ CALLBACK, if non-nil, is called once the sessions are loaded."
                                             (setq openclaw--sessions (plist-get res :sessions)
                                                   openclaw--sessions-defaults (plist-get res :defaults))
                                             (openclaw--mark-shown-read)
+                                            (openclaw--update-subagents)
                                             (when (get-buffer openclaw--sidebar-buffer)
                                               (openclaw--render-sidebar))
                                             (when (get-buffer openclaw--home-buffer)
@@ -2576,6 +2577,7 @@ Windows scrolled back into the transcript keep their place."
     (insert input)
     (openclaw--center (point-min) (point-max))
     (openclaw--show-attachments)
+    (openclaw--show-subagents)
     ;; The overlays are gone, the streamed thinking block's included.
     (setq openclaw--live-stream nil
           openclaw--live-fold nil
@@ -3007,6 +3009,42 @@ ignores case.  A name used by several gets its group added."
 
 (defface openclaw-attachment '((t :inherit shadow))
   "Face for attachment lines.")
+
+(defvar-local openclaw--subagents-overlay nil
+  "Overlay showing the session's running subagents above the prompt.")
+
+(defun openclaw--show-subagents ()
+  "Show the subagents this session spawned, while they run, above the prompt."
+  (when openclaw--subagents-overlay
+    (delete-overlay openclaw--subagents-overlay)
+    (setq openclaw--subagents-overlay nil))
+  (when-let* ((subagents (seq-filter (lambda (s)
+                                       (and (equal (plist-get s :classification) "subagent")
+                                            (equal (plist-get s :status) "running")
+                                            (equal (plist-get s :spawnedBy) openclaw--session-key)))
+                                     openclaw--sessions)))
+    ;; Over the newline that makes the blank line before the prompt,
+    ;; moving with the transcript's end as text streams in before it.
+    (let ((pos (marker-position openclaw--live-marker)))
+      (setq openclaw--subagents-overlay (make-overlay pos (1+ pos) nil t))
+      (overlay-put openclaw--subagents-overlay 'openclaw t)
+      (overlay-put openclaw--subagents-overlay 'before-string
+                   (mapconcat (lambda (s)
+                                (concat (propertize "● " 'face 'success)
+                                        (propertize (truncate-string-to-width
+                                                     (openclaw--session-name s)
+                                                     (- fill-column 2) nil nil "…")
+                                                    'face 'openclaw-attachment)
+                                        "\n"))
+                              subagents
+                              "")))))
+
+(defun openclaw--update-subagents ()
+  "Show each chat's running subagents, from the last `sessions.list'."
+  (dolist (buf (buffer-list))
+    (with-current-buffer buf
+      (when (derived-mode-p 'openclaw-chat-mode)
+        (openclaw--show-subagents)))))
 
 (defun openclaw--attachment-text (name size)
   "Attachment line for file NAME of SIZE bytes."

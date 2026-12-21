@@ -1442,6 +1442,41 @@ closing fence looked like an opening one."
                                      (buffer-substring openclaw--turn-start openclaw--live-marker)))))))
   (openclaw-test--kill-chats))
 
+(ert-deftest openclaw-test-chat-subagents ()
+  "A chat shows its running subagents above the prompt, until they finish."
+  (openclaw-test--with-gateway
+   (with-current-buffer (openclaw-test--open-chat "sp")
+     (cl-flet ((shown () (mapconcat (lambda (o) (or (overlay-get o 'before-string) ""))
+                                    (overlays-in (point-min) (point-max)) "")))
+       (let ((openclaw--sessions
+              (list (list :key "sp")
+                    (list :key "s1" :displayName "Worker" :classification "subagent"
+                          :status "running" :spawnedBy "sp")
+                    (list :key "s4" :displayName "Helper" :classification "subagent"
+                          :status "running" :spawnedBy "sp")
+                    (list :key "s2" :displayName "Finished" :classification "subagent"
+                          :status "done" :spawnedBy "sp")
+                    (list :key "s3" :displayName "Other" :classification "subagent"
+                          :status "running" :spawnedBy "elsewhere"))))
+         (openclaw--update-subagents)
+         ;; One line each, on the line between the transcript and the
+         ;; prompt: a blank line above them, and one below.
+         (should (string-match-p "\\`● Worker\n● Helper\n\\'" (shown)))
+         (should (= (overlay-start openclaw--subagents-overlay) openclaw--live-marker))
+         (should (eq (char-after openclaw--live-marker) ?\n))
+         ;; Streamed text goes above them.
+         (openclaw--chat-on-event "agent" '(:sessionKey "sp" :stream "assistant" :data (:delta "Hi")))
+         (should (= (overlay-start openclaw--subagents-overlay) openclaw--live-marker))
+         (should-not (string-match-p "Finished\\|Other" (shown)))
+         ;; Kept across a reload.
+         (openclaw-chat-reload)
+         (openclaw-test--reply "chat.history" (list :messages nil))
+         (should (string-match-p "● Worker" (shown))))
+       (let ((openclaw--sessions (list (list :key "sp"))))
+         (openclaw--update-subagents)
+         (should-not (string-match-p "Worker" (shown)))))))
+  (openclaw-test--kill-chats))
+
 ;;;; Sending
 
 (ert-deftest openclaw-test-send ()
