@@ -57,6 +57,7 @@
 ;;   C-c C-j  open any session, newest first
 ;;   RET/TAB  on a ▶ header: expand/collapse thinking or tool output
 ;;   mouse-1  on a ▶ header: same
+;;   RET/mouse-1  on a ● subagent line above the prompt: open its chat
 ;;
 ;; Chat mode line: a green ● while the agent is working (○ when idle)
 ;; and the session's name, and at the right its model (click to
@@ -3011,33 +3012,74 @@ ignores case.  A name used by several gets its group added."
   "Face for attachment lines.")
 
 (defvar-local openclaw--subagents-overlay nil
-  "Overlay showing the session's running subagents above the prompt.")
+  "Overlay over the running subagents' lines above the prompt.")
+
+(defun openclaw--chat-subagents ()
+  "The running subagents this chat's session spawned."
+  (seq-filter (lambda (s)
+                (and (equal (plist-get s :classification) "subagent")
+                     (equal (plist-get s :status) "running")
+                     (equal (plist-get s :spawnedBy) openclaw--session-key)))
+              openclaw--sessions))
+
+(defun openclaw-chat-open-subagent (&optional event)
+  "Open the chat of the running subagent on this line, or clicked in EVENT."
+  (interactive (list (and (mouse-event-p last-input-event) last-input-event))
+               openclaw-chat-mode)
+  (when-let* ((key (get-text-property (if event (posn-point (event-start event)) (point))
+                                      'openclaw-session)))
+    (openclaw-chat key)))
+
+(defvar-keymap openclaw-subagent-map
+  :parent openclaw-chat-mode-map
+  "RET" #'openclaw-chat-open-subagent
+  "<mouse-1>" #'openclaw-chat-open-subagent)
 
 (defun openclaw--show-subagents ()
-  "Show the subagents this session spawned, while they run, above the prompt."
-  (when openclaw--subagents-overlay
-    (delete-overlay openclaw--subagents-overlay)
-    (setq openclaw--subagents-overlay nil))
-  (when-let* ((subagents (seq-filter (lambda (s)
-                                       (and (equal (plist-get s :classification) "subagent")
-                                            (equal (plist-get s :status) "running")
-                                            (equal (plist-get s :spawnedBy) openclaw--session-key)))
-                                     openclaw--sessions)))
-    ;; Over the newline that makes the blank line before the prompt,
-    ;; moving with the transcript's end as text streams in before it.
-    (let ((pos (marker-position openclaw--live-marker)))
-      (setq openclaw--subagents-overlay (make-overlay pos (1+ pos) nil t))
-      (overlay-put openclaw--subagents-overlay 'openclaw t)
-      (overlay-put openclaw--subagents-overlay 'before-string
-                   (mapconcat (lambda (s)
-                                (concat (propertize "● " 'face 'success)
-                                        (propertize (truncate-string-to-width
-                                                     (openclaw--session-name s)
-                                                     (- fill-column 2) nil nil "…")
-                                                    'face 'openclaw-attachment)
-                                        "\n"))
-                              subagents
-                              "")))))
+  "Show the subagents this session spawned, while they run, above the prompt.
+Lines of text, so the cursor can go to them; RET or a click opens one."
+  (let ((inhibit-read-only t)
+        (buffer-undo-list t))
+    (when openclaw--subagents-overlay
+      ;; After a redraw the overlay is empty, and so is this.
+      (when (overlay-buffer openclaw--subagents-overlay)
+        (delete-region (overlay-start openclaw--subagents-overlay)
+                       (overlay-end openclaw--subagents-overlay)))
+      (delete-overlay openclaw--subagents-overlay)
+      (setq openclaw--subagents-overlay nil))
+    (when-let* ((subagents (openclaw--chat-subagents)))
+      (save-excursion
+        ;; At the transcript's end, before the newline that makes the
+        ;; blank line above the prompt.  Streamed text goes in before.
+        (let ((pos (marker-position openclaw--live-marker)))
+          (goto-char pos)
+          ;; A blank line above them, unless one shows already: a
+          ;; collapsed block's own is hidden with its body.
+          (unless (and (> pos 2)
+                       (eq (char-before pos) ?\n)
+                       (eq (char-before (1- pos)) ?\n)
+                       (not (invisible-p (1- pos))))
+            (insert (propertize "\n" 'read-only t 'front-sticky t 'rear-nonsticky t)))
+          (dolist (s subagents)
+            (insert (propertize
+                     (concat (propertize "● " 'font-lock-face 'success)
+                             (propertize (truncate-string-to-width
+                                          (openclaw--session-name s)
+                                          (- fill-column 2) nil nil "…")
+                                         'font-lock-face 'openclaw-attachment)
+                             "\n")
+                     'openclaw-session (plist-get s :key)
+                     ;; Not `keymap', which markdown-mode's font-lock strips.
+                     'local-map openclaw-subagent-map
+                     'read-only t 'front-sticky t 'rear-nonsticky t)))
+          (set-marker openclaw--live-marker pos)
+          ;; An overlay, as font-lock strips these too; it also keeps
+          ;; where the lines are.
+          (setq openclaw--subagents-overlay (make-overlay pos (point) nil t))
+          (overlay-put openclaw--subagents-overlay 'mouse-face 'highlight)
+          (overlay-put openclaw--subagents-overlay 'help-echo
+                       "RET, mouse-1: open this subagent's chat")
+          (openclaw--center pos (point)))))))
 
 (defun openclaw--update-subagents ()
   "Show each chat's running subagents, from the last `sessions.list'."

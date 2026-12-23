@@ -1446,8 +1446,8 @@ closing fence looked like an opening one."
   "A chat shows its running subagents above the prompt, until they finish."
   (openclaw-test--with-gateway
    (with-current-buffer (openclaw-test--open-chat "sp")
-     (cl-flet ((shown () (mapconcat (lambda (o) (or (overlay-get o 'before-string) ""))
-                                    (overlays-in (point-min) (point-max)) "")))
+     (cl-flet ((shown () (buffer-substring-no-properties openclaw--live-marker
+                                                         openclaw--input-marker)))
        (let ((openclaw--sessions
               (list (list :key "sp")
                     (list :key "s1" :displayName "Worker" :classification "subagent"
@@ -1459,22 +1459,71 @@ closing fence looked like an opening one."
                     (list :key "s3" :displayName "Other" :classification "subagent"
                           :status "running" :spawnedBy "elsewhere"))))
          (openclaw--update-subagents)
-         ;; One line each, on the line between the transcript and the
-         ;; prompt: a blank line above them, and one below.
-         (should (string-match-p "\\`● Worker\n● Helper\n\\'" (shown)))
-         (should (= (overlay-start openclaw--subagents-overlay) openclaw--live-marker))
-         (should (eq (char-after openclaw--live-marker) ?\n))
+         ;; One line each, between the transcript and the prompt, with a
+         ;; blank line below them.
+         (should (string-match-p "\\`● Worker\n● Helper\n\n[^\n]*> \\'" (shown)))
+         (should (get-text-property openclaw--live-marker 'read-only))
          ;; Streamed text goes above them.
          (openclaw--chat-on-event "agent" '(:sessionKey "sp" :stream "assistant" :data (:delta "Hi")))
-         (should (= (overlay-start openclaw--subagents-overlay) openclaw--live-marker))
-         (should-not (string-match-p "Finished\\|Other" (shown)))
+         (should (string-prefix-p "● Worker" (shown)))
+         (should (string-match-p "Hi" (buffer-substring (point-min) openclaw--live-marker)))
          ;; Kept across a reload.
          (openclaw-chat-reload)
          (openclaw-test--reply "chat.history" (list :messages nil))
-         (should (string-match-p "● Worker" (shown))))
+         ;; An empty transcript has no blank line of its own above them.
+         (should (string-match-p "\\`\n?● Worker" (shown))))
        (let ((openclaw--sessions (list (list :key "sp"))))
          (openclaw--update-subagents)
-         (should-not (string-match-p "Worker" (shown)))))))
+         (should-not (string-match-p "Worker" (buffer-string)))))))
+  (openclaw-test--kill-chats))
+
+(ert-deftest openclaw-test-chat-subagents-after-fold ()
+  "A blank line shows between a collapsed block and the subagents."
+  (openclaw-test--with-gateway
+   (with-current-buffer (openclaw-test--open-chat "sf")
+     (openclaw--chat-on-event "agent" '(:sessionKey "sf" :stream "thinking" :data (:delta "Hmm.")))
+     (openclaw--chat-on-event "agent" '(:sessionKey "sf" :stream "tool"
+                                        :data (:phase "start" :toolCallId "t" :name "exec"
+                                               :args (:title "Run"))))
+     (let ((openclaw--sessions
+            (list (list :key "s1" :displayName "Worker" :classification "subagent"
+                        :status "running" :spawnedBy "sf"))))
+       (openclaw--show-subagents)
+       ;; The text as shown, the collapsed blocks' bodies left out.
+       (let ((s ""))
+         (dolist (i (number-sequence (point-min) (1- openclaw--input-marker)))
+           (unless (invisible-p i) (setq s (concat s (string (char-after i))))))
+         (should (string-match-p "Terminal: Run\n\n● Worker\n\n" s))))))
+  (openclaw-test--kill-chats))
+
+(ert-deftest openclaw-test-chat-open-subagent ()
+  "RET or a click on a subagent's line opens its chat."
+  (openclaw-test--with-gateway
+   (with-current-buffer (openclaw-test--open-chat "so")
+     (let ((openclaw--sessions
+            (list (list :key "so")
+                  (list :key "s1" :displayName "Worker" :classification "subagent"
+                        :status "running" :spawnedBy "so")
+                  (list :key "s2" :displayName "Helper" :classification "subagent"
+                        :status "running" :spawnedBy "so")))
+           opened)
+       (cl-letf (((symbol-function 'openclaw-chat) (lambda (key) (setq opened key))))
+         (openclaw--show-subagents)
+         ;; Where the arrow keys leave the cursor: the start of the line.
+         (goto-char (point-min))
+         (search-forward "Worker")
+         (forward-line 0)
+         ;; The map Emacs uses at point, as `get-pos-property' finds it.
+         (let ((map (or (get-pos-property (point) 'local-map)
+                        (get-pos-property (point) 'keymap))))
+           (should (keymapp map))
+           (should (eq (lookup-key map (kbd "RET")) #'openclaw-chat-open-subagent))
+           (should (eq (lookup-key map [mouse-1]) #'openclaw-chat-open-subagent))
+           ;; Other chat keys still work there.
+           (should (eq (lookup-key map (kbd "C-c C-g")) #'openclaw-chat-reload)))
+         (forward-line 1)
+         (openclaw-chat-open-subagent)
+         (should (equal opened "s2"))))))
   (openclaw-test--kill-chats))
 
 ;;;; Sending
