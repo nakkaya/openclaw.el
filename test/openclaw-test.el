@@ -2831,7 +2831,9 @@ Generates the autoloads file as package installation does."
            (p (openclaw--connect-params "nonce" 123)))
       (should (equal (plist-get (plist-get p :device) :signature)
                      "v2|dev|cli|cli|operator|operator.read,operator.write|123|tok|nonce"))
-      (should (equal (plist-get p :auth) '(:token "tok"))))))
+      (should (equal (plist-get p :auth) '(:token "tok")))
+      ;; No question panel here, so the agent asks in plain text.
+      (should (seq-contains-p (plist-get p :caps) "no-question-input")))))
 
 ;;;; Device key
 

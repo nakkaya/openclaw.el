@@ -292,6 +292,8 @@ them."
                :platform ,(symbol-name system-type) :mode ,openclaw--client-mode)
       :role ,openclaw--role
       :scopes ,(vconcat scopes)
+      ;; No question panel: ask_user is refused, the agent asks in text.
+      :caps ["no-question-input"]
       :auth ,(if token `(:token ,token) `(:deviceToken ,device-token))
       :device (:id ,(plist-get identity :deviceId)
                :publicKey ,(plist-get identity :publicKey)
